@@ -2,7 +2,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
-from telegram.error import TelegramError
+from telegram.error import BadRequest, TelegramError
 
 from receiptbot.bot import Bot, Draft, build_app, money, parse_amount
 from receiptbot.ledger import Ledger
@@ -15,6 +15,12 @@ RECEIPT = Receipt([Item("Чай", 9050), Item("Кофе", 12500)], 21550)
 def callback(markup, prefix):
     return next(b.callback_data for row in markup.inline_keyboard for b in row
                 if b.callback_data.startswith(prefix + ":"))
+
+
+def mentions(call):
+    raw = call.args[-1].encode("utf-16-le")
+    return [(e.url, raw[2 * e.offset:2 * (e.offset + e.length)].decode("utf-16-le"))
+            for e in call.kwargs.get("entities", ())]
 
 
 class TestDraft(unittest.TestCase):
@@ -213,6 +219,8 @@ class TestBot(unittest.IsolatedAsyncioTestCase):
         self.assertIn("510,00", text)
         self.assertIn("Аренда дома", text)
         self.assertNotIn("распознано", text)
+        self.assertEqual(mentions(self.status.edit_text.call_args),
+                         [("tg://user?id=1", "Лена")] * 2)
         await self.press("participate:0:0", 2)
         self.assertEqual(draft.people, {1})
         await self.press("cancel:2:0", 2)
@@ -276,6 +284,7 @@ class TestBot(unittest.IsolatedAsyncioTestCase):
         self.msg.chat.type = "private"
         self.msg.document, self.msg.photo = self.media, []
         await self.bot.photo(self.update, self.ctx)
+        self.assertNotIn("entities", self.status.edit_text.call_args.kwargs)
         await self.press("cancel:0:0", 1)
         self.assertEqual(self.bot.drafts, {})
         self.assertEqual(self.db.version(-10), 0)
@@ -354,6 +363,7 @@ class TestBot(unittest.IsolatedAsyncioTestCase):
         await self.press(share, 1)
         self.ctx.bot.send_message.assert_awaited_once()
         chat, text = self.ctx.bot.send_message.await_args.args
+        self.assertEqual(set(mentions(self.ctx.bot.send_message.await_args)), {("tg://user?id=1", "Лена")})
         self.assertEqual(chat, -10)
         self.assertIn("Какао", text)
         self.assertNotIn("Кофе", text)
@@ -486,6 +496,8 @@ class TestBot(unittest.IsolatedAsyncioTestCase):
         query.data = "save:3:0"
         await self.bot.callback(self.update, self.ctx)
         self.assertIn("Чек учтён", self.ctx.bot.send_message.call_args.args[1])
+        self.assertEqual(set(mentions(self.ctx.bot.send_message.call_args)),
+                         {("tg://user?id=1", "Лена"), ("tg://user?id=2", "Маша")})
         self.assertEqual(self.db.debts(-10), [(2, 1, 10775)])
         query.data = f"paid:{self.db.version(-10)}:2:1"
         await self.bot.callback(self.update, self.ctx)
@@ -499,9 +511,57 @@ class TestBot(unittest.IsolatedAsyncioTestCase):
         self.db.reminders(-10, True)
         await self.bot.remind(self.ctx)
         self.assertIn("Маша → Лена", self.ctx.bot.send_message.call_args.args[1])
+        self.assertEqual(mentions(self.ctx.bot.send_message.call_args),
+                         [("tg://user?id=2", "Маша"), ("tg://user?id=1", "Лена")])
         self.db.settle(-10, 2, 1, self.db.version(-10))
         await self.bot.remind(self.ctx)
         self.ctx.bot.send_message.assert_awaited_once()
+
+    async def test_balance_distinguishes_names_and_mentions_only_outstanding_debts_after_paid(self):
+        for u in (2, 3):
+            self.db.join(-10, u, "Лёша 🥨")
+        self.db.record(-10, "a", 1, {2: 100, 3: 500})
+        self.msg.text, self.ctx.args = "/balance", []
+        await self.bot.command(self.update, self.ctx)
+        payer = ("tg://user?id=1", "Лена")
+        second = ("tg://user?id=2", "Лёша 🥨 (2)")
+        third = ("tg://user?id=3", "Лёша 🥨 (3)")
+        self.assertEqual(mentions(self.msg.reply_text.call_args), [second, payer, third, payer])
+        query = await self.press(f"paid:{self.db.version(-10)}:2:1", 1)
+        self.assertEqual(mentions(query.edit_message_text.call_args), [third, payer])
+        query = await self.press(f"paid:{self.db.version(-10)}:3:1", 1)
+        self.assertIn("Долгов нет", query.edit_message_text.call_args.args[0])
+        self.assertNotIn("entities", query.edit_message_text.call_args.kwargs)
+
+    async def test_balance_pages_restart_offsets_and_include_all_participants(self):
+        for user in range(2, 49):
+            self.db.join(-10, user, f"🛶 Участник {user}")
+        self.db.record(-10, "large", 1, {user: 1800 for user in range(2, 49)})
+        self.msg.text, self.ctx.args = "/balance", []
+        await self.bot.command(self.update, self.ctx)
+        calls = self.msg.reply_text.await_args_list
+        self.assertGreater(len(calls), 1)
+        debtors = []
+        for call in calls:
+            self.assertLessEqual(len(call.args[0]), 4096)
+            self.assertEqual(len(mentions(call)), len(call.args[0].splitlines()) * 2)
+            debtors.extend(mentions(call)[::2])
+        self.assertEqual(debtors, [(f"tg://user?id={i}", f"🛶 Участник {i}") for i in range(2, 49)])
+
+    async def test_balance_keeps_plain_debt_when_a_mention_is_rejected(self):
+        self.db.record(-10, "a", 1, {2: 100})
+        self.msg.text, self.ctx.args = "/balance", []
+        self.msg.reply_text.side_effect = [BadRequest("Can't parse entities: user not found"), self.status]
+        await self.bot.command(self.update, self.ctx)
+        first, retry = self.msg.reply_text.await_args_list
+        self.assertIn("entities", first.kwargs)
+        self.assertNotIn("entities", retry.kwargs)
+        self.assertEqual(first.args, retry.args)
+        self.assertIn("Маша → Лена", retry.args[0])
+        self.msg.reply_text.side_effect = BadRequest("Chat not found")
+        with self.assertRaises(BadRequest):
+            await self.bot.command(self.update, self.ctx)
+        self.assertEqual(self.msg.reply_text.await_count, 3)
 
     async def test_telegram_application_can_be_built_offline(self):
         app = build_app("123:dummy", self.db, {-10})

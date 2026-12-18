@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 from .ledger import split
+from .mentions import compose, mention
 from .types import Item, money
 
 PAGE = 8
@@ -56,8 +57,16 @@ def tally(options, claims, owner):
 
 
 def names_line(users, names):
-    text = ", ".join(names[u] for u in sorted(users))
-    return text if len(text) <= 68 else f"{text[:64]}… ({len(users)})"
+    # Keep whole links when a dish is shared by many people.
+    people = []
+    length = 0
+    for user in sorted(users):
+        length += len(names[user]) + (2 if people else 0)
+        if length > 68 or len(people) == 6:
+            people.append(f"ещё {len(users) - len(people)}")
+            break
+        people.append(mention(user, names))
+    return compose(*people, sep=", ")
 
 
 def navigation(page, size, count, key):
@@ -73,11 +82,12 @@ def summary(draft, names):
     shares = draft.shares()
     payer = draft.owner
     title = f"{draft.expense_name} ·" if draft.expense_name else "Итого"
-    lines = [f"{title} {money(draft.total)} · плательщик {names[payer]}",
+    payee = mention(payer, names)
+    lines = [compose(f"{title} {money(draft.total)} · плательщик ", payee),
              f"Доля плательщика · {money(shares.get(payer, 0))}"]
     for user in sorted(shares):
         if user != payer and shares[user]:
-            lines.append(f"{names[user]} → {names[payer]} · {money(shares[user])}")
+            lines.append(compose(mention(user, names), " → ", payee, f" · {money(shares[user])}"))
     if len(lines) == 2:
         lines.append("Переводов нет.")
     return lines
@@ -106,16 +116,17 @@ def preview(draft, names):
         keyboard = navigation(draft.page, RESULT_PAGE, len(entries) - 2, key)
         keyboard += [[key("Вернуться к выбору", "reopen")],
                      [key("Подтвердить расчёт", "save"), cancel]]
-        return "\n".join(lines), InlineKeyboardMarkup(keyboard)
+        return compose(*lines, sep="\n"), InlineKeyboardMarkup(keyboard)
 
     start = draft.page * PAGE
+    payer = mention(draft.owner, names)
     if draft.expense_name:
-        lines = [f"{draft.expense_name} · {money(draft.total)}", f"Плательщик — {names[draft.owner]}",
+        lines = [f"{draft.expense_name} · {money(draft.total)}", compose("Плательщик — ", payer),
                  "", "Делим поровну. Плательщик отмечает людей по имени и может убрать себя.",
                  "Чтобы присоединиться, нажми «Участвую / выйти»."]
     else:
         title = "Кто что заказал?" if draft.by_item else "Делим поровну"
-        lines = [title, f"Платит {names[draft.owner]} · {money(draft.total) if draft.total else 'укажи /total'}"]
+        lines = [title, compose("Платит ", payer, " · ", money(draft.total) if draft.total else "укажи /total")]
 
     keyboard = [] if draft.by_item else participant_buttons(draft, names, key)
     count = 0
@@ -132,7 +143,7 @@ def preview(draft, names):
                 continue
             users = draft.claims.get(i, set())
             voters = names_line(users, names) if users else "не выбрано"
-            lines.append(f"{label} · {money(option.amount)} — {voters}")
+            lines.append(compose(f"{label} · {money(option.amount)} — ", voters))
             keyboard.append([key(option.button_text(len(users)), "item", i)])
     elif not draft.expense_name:
         count = len(draft.items)
@@ -157,9 +168,11 @@ def preview(draft, names):
         lines.append(f"\nОсталось распределить {money(draft.total - sum(shares.values()))}"
                      f" · позиций {draft.unclaimed}")
     if shares:
-        totals = " · ".join(f"{names[u]} {money(shares[u])}" for u in sorted(shares))
-        lines.append("\nПо участникам\n" + (totals if len(totals) <= 950 else
-                     f"Участвуют {len(shares)} чел. Полный список в итогах."))
+        totals = compose(*(compose(mention(u, names), " ", money(shares[u])) for u in sorted(shares)),
+                         sep=" · ")
+        lines.append("\nПо участникам")
+        lines.append(totals if len(totals) <= 950 and len(shares) <= 40 else
+                     f"Участвуют {len(shares)} чел. Полный список в итогах.")
     if draft.expense_name and not draft.has_transfer(shares):
         lines.append("\nВыбери, кто вернёт деньги плательщику.")
     elif shares and not draft.unclaimed:
@@ -171,4 +184,4 @@ def preview(draft, names):
     else:
         lines.append("\nПлательщик может исправить чек ответом /item или /total. Правки сбросят голоса.")
     keyboard.append([key("Обновить", "refresh"), cancel])
-    return "\n".join(lines), InlineKeyboardMarkup(keyboard)
+    return compose(*lines, sep="\n"), InlineKeyboardMarkup(keyboard)

@@ -18,6 +18,7 @@ from telegram.ext import Application, CallbackQueryHandler, CommandHandler, Defa
 
 from .amounts import parse_amount, parse_expense
 from .ledger import Ledger, split
+from .mentions import compose, mention, send_text
 from .types import Item, Receipt, money
 from .voting import PAGE, RESULT_PAGE, button, portions, preview, summary, tally
 
@@ -291,10 +292,13 @@ class Bot:
         counts = Counter(names.values())
         return {u: n if counts[n] == 1 else f"{n} ({u})" for u, n in names.items()}
 
-    def balance(self, chat: int) -> str:
+    def balance_messages(self, chat: int, prefix: str = "") -> list[str]:
         names = self.names(chat)
-        return "\n".join(f"{names[d]} → {names[c]}  {money(n)}"
-                         for d, c, n in self.ledger.debts(chat)) or "Долгов нет."
+        lines = [compose(mention(d, names), " → ", mention(c, names), "  ", money(n))
+                 for d, c, n in self.ledger.debts(chat)] or ["Долгов нет."]
+        if prefix:
+            lines[0] = compose(prefix, "\n", lines[0])
+        return [compose(*lines[i:i + RESULT_PAGE], sep="\n") for i in range(0, len(lines), RESULT_PAGE)]
 
     def accept(self, update):
         chat, user = update.effective_chat, update.effective_user
@@ -334,7 +338,7 @@ class Bot:
         draft = Draft(user.id, token, receipt, private=private, share_enabled=private and self.group_sharing)
         self.drafts[chat, status.message_id] = draft
         text, keyboard = draft.private_preview() if private else draft.preview(self.names(chat))
-        await status.edit_text(text, reply_markup=keyboard)
+        await send_text(status.edit_text, text, reply_markup=keyboard)
 
     async def expense(self, msg, user, args):
         if msg.chat.type not in ("group", "supergroup"):
@@ -354,7 +358,7 @@ class Bot:
         draft = Draft(user.id, token, Receipt([], amount), expense_name=name)
         self.ledger.join(chat, user.id, display_name(user))
         text, keyboard = draft.preview(self.names(chat))
-        sent = await msg.reply_text(text, reply_markup=keyboard)
+        sent = await send_text(msg.reply_text, text, reply_markup=keyboard)
         self.drafts[chat, sent.message_id] = draft
 
     async def command(self, update, context):
@@ -389,7 +393,8 @@ class Bot:
         elif command == "check":
             await msg.reply_text("Пришли фото чека в ответ.", do_quote=True, reply_markup=ForceReply(selective=True))
         elif command == "balance":
-            await msg.reply_text(self.balance(chat))
+            for text in self.balance_messages(chat):
+                await send_text(msg.reply_text, text)
         elif command == "paid":
             version = self.ledger.version(chat)
             names = self.names(chat)
@@ -424,7 +429,7 @@ class Bot:
                 await msg.reply_text(str(exc))
                 return
             text, keyboard = draft.private_preview() if draft.private else draft.preview(self.names(chat))
-            await reply.edit_text(text, reply_markup=keyboard)
+            await send_text(reply.edit_text, text, reply_markup=keyboard)
         else:
             if self.group_sharing and msg.chat.type == "private":
                 await msg.reply_text(PRIVATE_HELP + "\n\nПосле проверки нажми «Разделить с друзьями».",
@@ -467,7 +472,7 @@ class Bot:
         group = Draft(user.id, draft.token, Receipt(list(draft.items), draft.total))
         payer = display_name(user)
         text, keyboard = group.preview({user.id: payer})
-        message = await context.bot.send_message(chat, text, reply_markup=keyboard)
+        message = await send_text(context.bot.send_message, text, chat_id=chat, reply_markup=keyboard)
         self.ledger.join(chat, user.id, payer)
         self.drafts[chat, message.message_id] = group
         draft.shared_to = draft.destinations[chat]
@@ -480,11 +485,16 @@ class Bot:
             await query.answer(notice)
         options = {"reply_markup": keyboard} if keyboard is not None else {}
         try:
-            await query.edit_message_text(text, **options)
+            await send_text(query.edit_message_text, text, **options)
         except TelegramError:
-            message = await context.bot.send_message(key[0], text, **options)
+            message = await send_text(context.bot.send_message, text, chat_id=key[0], **options)
             if keyboard is not None and key in self.drafts:
                 self.drafts[key[0], message.message_id] = self.drafts.pop(key)
+
+    async def publish_result(self, query, context, key, messages):
+        await self.publish(query, context, key, messages[0])
+        for text in messages[1:]:
+            await send_text(context.bot.send_message, text, chat_id=key[0])
 
     async def callback(self, update, context):
         query, user = update.callback_query, update.effective_user.id
@@ -505,7 +515,7 @@ class Bot:
                     or recipient != str(user) or not self.ledger.settle(chat, arg, user, int(rev))):
                 await query.answer("Только получатель может отметить перевод. Проверь /paid.")
                 return
-            await self.publish(query, context, key, "Возврат учтён.\n" + self.balance(chat))
+            await self.publish_result(query, context, key, self.balance_messages(chat, "Возврат учтён."))
             return
         if not draft or draft.expires < monotonic():
             await query.answer("Черновик закрыт. Проверь /balance перед повторной отправкой.")
@@ -570,16 +580,15 @@ class Bot:
                     await query.answer(str(exc))
                     return
                 if not draft.has_transfer(shares):
-                    messages = ["\n".join(summary(draft, names))]
+                    messages = [compose(*summary(draft, names), sep="\n")]
                 elif self.ledger.record(chat, draft.token, user, shares):
                     lines = [f"{kind} учтён", *summary(draft, names), "Все долги — /balance"]
-                    messages = ["\n".join(lines[i:i + RESULT_PAGE]) for i in range(0, len(lines), RESULT_PAGE)]
+                    messages = [compose(*lines[i:i + RESULT_PAGE], sep="\n")
+                                for i in range(0, len(lines), RESULT_PAGE)]
                 else:
                     messages = [f"Этот {kind.lower()} уже учтён."]
             del self.drafts[key]
-            await self.publish(query, context, key, messages[0])
-            for message in messages[1:]:
-                await context.bot.send_message(chat, message)
+            await self.publish_result(query, context, key, messages)
             return
         if action == "refresh":
             # Keep current callbacks when the roster has not changed.
@@ -609,7 +618,8 @@ class Bot:
         for chat in self.ledger.scheduled():
             if chat in self.allowed and self.ledger.debts(chat):
                 try:
-                    await context.bot.send_message(chat, "Остались переводы\n" + self.balance(chat))
+                    for text in self.balance_messages(chat, "Остались переводы"):
+                        await send_text(context.bot.send_message, text, chat_id=chat)
                 except TelegramError:
                     logging.warning("Could not send reminder")
 
