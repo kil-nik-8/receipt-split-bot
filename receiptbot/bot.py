@@ -22,6 +22,8 @@ from .mentions import compose, mention, send_text
 from .types import Item, Receipt, money
 from .voting import PAGE, RESULT_PAGE, button, portions, preview, summary, tally
 
+ROSTER_NOTICE = ("Для списка участников я запоминаю только имя и Telegram ID автора, "
+                 "когда получаю обычное сообщение в группе. Переписку не сохраняю.")
 HELP = """Как разделить расходы в группе
 
 /expense 1200 Такси — разделить сумму без чека. Автор команды оплатил расход. Отметьте участников кнопками.
@@ -33,7 +35,9 @@ HELP = """Как разделить расходы в группе
 /balance — кто кому должен
 /paid — отметить полученный перевод
 /remind on или /remind off — напоминания в группе
-/id — номер чата"""
+/id — номер чата
+
+""" + ROSTER_NOTICE + " В открытом расчёте нажмите «Обновить», чтобы увидеть новые имена."
 EDIT = """Исправления отправляй ответом на черновик.
 /total 1200,50 — заменить итог
 /item 2 300 Чай — исправить строку
@@ -303,6 +307,11 @@ class Bot:
     def accept(self, update):
         chat, user = update.effective_chat, update.effective_user
         return chat and user and not user.is_bot and chat.id in self.allowed
+
+    async def remember_sender(self, update, context):
+        if self.accept(update) and not update.message.sender_chat:
+            user = update.effective_user
+            self.ledger.join(update.effective_chat.id, user.id, display_name(user))
 
     async def photo(self, update, context):
         if not self.accept(update):
@@ -643,6 +652,9 @@ def build_app(token: str, ledger: Ledger, allowed: set[int], *, client=None, gro
     app.add_handler(CallbackQueryHandler(bot.callback))
     # Keep handling commands while the background OCR worker serializes scans.
     app.add_handler(MessageHandler(normal & (filters.PHOTO | filters.Document.IMAGE), bot.photo, block=False))
+    # A separate handler group also sees ordinary photos ignored by the scanner.
+    ordinary = normal & filters.ChatType.GROUPS & ~filters.StatusUpdate.ALL & ~filters.COMMAND
+    app.add_handler(MessageHandler(ordinary, bot.remember_sender), group=1)
     app.job_queue.run_daily(bot.remind, time(18, tzinfo=ZoneInfo("Europe/Moscow")), days=(0,))
     app.job_queue.run_repeating(bot.expire, interval=3600)
     return app

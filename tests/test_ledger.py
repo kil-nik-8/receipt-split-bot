@@ -14,6 +14,15 @@ class TestLedger(unittest.TestCase):
             for user in (10, 20, 30):
                 self.ledger.join(group, user, f"Пользователь {user}")
 
+    def test_repeat_sender_only_updates_a_changed_name_in_that_chat(self):
+        before = self.ledger.db.total_changes
+        self.ledger.join(-1, 10, "Пользователь 10")
+        self.assertEqual(self.ledger.db.total_changes, before)
+        self.ledger.join(-1, 10, "Маша")
+        self.assertEqual(self.ledger.db.total_changes, before + 1)
+        self.assertEqual(self.ledger.members(-1)[10], "Маша")
+        self.assertEqual(self.ledger.members(-2)[10], "Пользователь 10")
+
     def test_rounding(self):
         self.assertEqual(split(100, {20, 10, 30}), {10: 34, 20: 33, 30: 33})
         self.assertEqual(split(1, {10, 20}), {10: 1, 20: 0})

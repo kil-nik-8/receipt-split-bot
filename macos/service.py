@@ -13,7 +13,7 @@ from telegram.ext import (
     ApplicationHandlerStop, CommandHandler, Defaults, ExtBot, TypeHandler, filters,
 )
 
-from receiptbot.bot import PRIVATE_HELP, build_app
+from receiptbot.bot import PRIVATE_HELP, ROSTER_NOTICE, build_app
 from receiptbot.ledger import Ledger
 from .connect import DATA, claim, owner, write_file
 from .secret import read_token
@@ -130,6 +130,7 @@ def add_pairing(app, allowed, expected, *, expected_id=None):
                 allowed.add(chat.id)
                 text = (f"Группа подключена. Отправьте /check@{bot.username} и ответьте на запрос "
                         "фотографией чека. Каждый сможет отметить свои позиции.\n"
+                        f"{ROSTER_NOTICE}\n"
                         f"Владелец может отключить группу командой /disconnect@{bot.username}.")
         await update.message.reply_text(text)
         raise ApplicationHandlerStop

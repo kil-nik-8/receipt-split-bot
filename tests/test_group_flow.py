@@ -30,12 +30,14 @@ class OfflineTelegram(BaseRequest):
     async def initialize(self):
         self.ids = count(100)
         self.edited = asyncio.Event()
+        self.requests = []
 
     async def shutdown(self):
         pass
 
     async def do_request(self, url, method, request_data=None, **kwargs):
         endpoint = url.rsplit("/", 1)[-1]
+        self.requests.append(endpoint)
         if endpoint == "receipt.jpg":
             return 200, b"photo"
         if endpoint in ("sendMessage", "editMessageText"):
@@ -59,6 +61,11 @@ class OfflineTelegram(BaseRequest):
 
 
 class GroupFlowTest(IsolatedAsyncioTestCase):
+    def assert_people(self, api, *expected):
+        buttons = api.last["reply_markup"]["inline_keyboard"]
+        persons = [b["text"] for row in buttons for b in row if b["callback_data"].startswith("person:")]
+        self.assertCountEqual(persons, expected)
+
     def assert_mentions(self, api, *users, label=None):
         # PTB decodes the wire offsets as UTF-16, including emoji in names and titles.
         msg = Message.de_json(api.last, None)
@@ -89,13 +96,14 @@ class GroupFlowTest(IsolatedAsyncioTestCase):
         self.addAsyncCleanup(app.stop)
         ids = count(1)
 
-        async def message(**fields):
+        async def message(*, sender=OWNER, edited=False, **fields):
             n = next(ids)
-            msg = {"message_id": n, "date": 1, "chat": CHAT, "from": OWNER, **fields}
-            if "text" in msg:
+            msg = {"message_id": n, "date": 1, "chat": CHAT, "from": sender, **fields}
+            if msg.get("text", "").startswith("/"):
                 command = msg["text"].split()[0]
                 msg["entities"] = [dict(type="bot_command", offset=0, length=len(command))]
-            await app.process_update(Update.de_json(dict(update_id=n, message=msg), client))
+            kind = "edited_message" if edited else "message"
+            await app.process_update(Update.de_json({"update_id": n, kind: msg}, client))
 
         async def press(user, action, arg=0):
             n = next(ids)
@@ -108,6 +116,66 @@ class GroupFlowTest(IsolatedAsyncioTestCase):
         await message(text="/connect@split_test_bot")
         self.assertIn(CHAT["id"], allowed)
         return api, db, scanner, message, press
+
+    async def test_group_messages_update_people_without_changing_the_split(self):
+        api, db, scanner, message, press = await self.connected_group()
+        chat = CHAT["id"]
+        await message(text="/expense 1200 Такси")
+        self.assert_people(api, "✓ Маша")
+        api.requests.clear()
+        await message(sender=FRIEND, text="Уже выхожу")
+        self.assertEqual(api.requests, [])
+        self.assertEqual(db.members(chat), {10: "Маша", 20: "Лёша"})
+        await press(OWNER, "refresh")
+        self.assert_people(api, "✓ Маша", "○ Лёша")
+        self.assert_mentions(api, OWNER)
+        await press(OWNER, "person", FRIEND["id"])
+
+        renamed = dict(FRIEND, first_name="Алексей")
+        third = dict(FRIEND, id=30, first_name="Ира")
+        api.requests.clear()
+        await message(sender=renamed, text="На месте")
+        await message(sender=third, photo=[dict(FILE, width=80, height=80)])
+        await asyncio.sleep(0)  # Let the non-blocking photo handler run.
+        self.assertEqual(api.requests, [])
+        scanner.scan.assert_not_called()
+        self.assertEqual(db.members(chat), {10: "Маша", 20: "Алексей", 30: "Ира"})
+        await press(OWNER, "refresh")
+        self.assert_people(api, "✓ Маша", "✓ Алексей", "○ Ира")
+        self.assert_mentions(api, OWNER, renamed)
+        self.assertIn("Алексей 600,00", api.last["text"])
+        self.assertEqual(db.version(chat), 0)
+        self.assertEqual(db.debts(chat), [])
+
+    async def test_text_reply_to_bot_also_registers_the_sender_silently(self):
+        api, db, scanner, message, _ = await self.connected_group()
+        api.requests.clear()
+        await message(sender=FRIEND, text="Моя доля", reply_to_message=api.last)
+        self.assertEqual(api.requests, [])
+        self.assertEqual(db.members(CHAT["id"]), {FRIEND["id"]: FRIEND["first_name"]})
+        self.assertNotIn("Моя доля", "\n".join(db.db.iterdump()))
+        scanner.scan.assert_not_called()
+
+    async def test_only_new_user_messages_in_connected_groups_update_people(self):
+        api, db, scanner, message, _ = await self.connected_group()
+        chat = CHAT["id"]
+        initial = db.members(chat)
+        api.requests.clear()
+        await message(chat=dict(id=OWNER["id"], type="private"), text="Привет")
+        self.assertEqual(db.members(OWNER["id"]), {})
+        await message(sender=FRIEND, text="Правка", edited=True)
+        await message(sender=BOT, text="От бота")
+        await message(sender=FRIEND, text="От группы", sender_chat=CHAT)
+        await message(sender=FRIEND, new_chat_members=[dict(FRIEND, id=30)])
+        self.assertEqual(db.members(chat), initial)
+        self.assertEqual(api.requests, [])
+
+        await message(text="/disconnect")
+        api.requests.clear()
+        await message(sender=FRIEND, text="Привет")
+        self.assertEqual(db.members(chat), initial)
+        self.assertEqual(api.requests, [])
+        scanner.scan.assert_not_called()
 
     async def test_group_photo_votes_review_and_confirmation(self):
         api, db, scanner, message, press = await self.connected_group()
@@ -180,9 +248,7 @@ class GroupFlowTest(IsolatedAsyncioTestCase):
         title = '🚕 Маша & <b>Лёша🦊</b> <a href="tg://user?id=30">Ира</a>'
         await message(text=f"/expense 1200 {title}")
         self.assert_mentions(api, OWNER, label=title)
-        buttons = api.last["reply_markup"]["inline_keyboard"]
-        persons = [b["text"] for row in buttons for b in row if b["callback_data"].startswith("person:")]
-        self.assertCountEqual(persons, ["✓ Маша", "○ Лёша🦊", "○ Ира"])
+        self.assert_people(api, "✓ Маша", "○ Лёша🦊", "○ Ира")
         await press(OWNER, "person", 30)
         await press(OWNER, "person", 30)
         self.assert_mentions(api, OWNER, label=title)

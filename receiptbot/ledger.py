@@ -52,7 +52,8 @@ class Ledger:
         with self.db:
             self.db.execute(
                 "INSERT INTO members VALUES(?,?,?) ON CONFLICT(chat,user) "
-                "DO UPDATE SET name=excluded.name", (chat, user, name)
+                "DO UPDATE SET name=excluded.name WHERE members.name <> excluded.name",
+                (chat, user, name)
             )
 
     def members(self, chat: int) -> dict[int, str]:
