@@ -1,0 +1,93 @@
+"""One ledger per Telegram chat. All amounts are integer kopecks."""
+
+import sqlite3
+from pathlib import Path
+
+
+def split(amount: int, people: set[int] | frozenset[int]) -> dict[int, int]:
+    """Assign the remainder deterministically without losing any kopecks."""
+    if type(amount) is not int or amount <= 0 or not people:
+        raise ValueError("Нужны положительная сумма и участники.")
+    base, remainder = divmod(amount, len(people))
+    return {user: base + (i < remainder) for i, user in enumerate(sorted(people))}
+
+
+class Ledger:
+    def __init__(self, path: str):
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(path)
+        self.db.executescript("""
+            PRAGMA foreign_keys=ON;
+            CREATE TABLE IF NOT EXISTS members (
+                chat INTEGER, user INTEGER, name TEXT NOT NULL, PRIMARY KEY(chat, user)
+            );
+            CREATE TABLE IF NOT EXISTS events (
+                id INTEGER PRIMARY KEY, chat INTEGER, token TEXT NOT NULL, payer INTEGER,
+                created TEXT DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY(chat, payer) REFERENCES members(chat, user), UNIQUE(chat, token)
+            );
+            CREATE TABLE IF NOT EXISTS shares (
+                event INTEGER REFERENCES events(id), user INTEGER,
+                amount INTEGER NOT NULL CHECK(amount >= 0), PRIMARY KEY(event, user)
+            );
+            CREATE TABLE IF NOT EXISTS reminders (chat INTEGER PRIMARY KEY);
+        """)
+
+    def join(self, chat: int, user: int, name: str):
+        with self.db:
+            self.db.execute(
+                "INSERT INTO members VALUES(?,?,?) ON CONFLICT(chat,user) "
+                "DO UPDATE SET name=excluded.name", (chat, user, name)
+            )
+
+    def members(self, chat: int) -> dict[int, str]:
+        return dict(self.db.execute("SELECT user,name FROM members WHERE chat=? ORDER BY user", (chat,)))
+
+    def record(self, chat: int, token: str, payer: int, shares: dict[int, int]) -> bool:
+        """Atomically record an expense once, using a stable receipt token."""
+        if (not shares or any(type(v) is not int or v < 0 for v in shares.values())
+                or sum(shares.values()) <= 0 or not set(shares) <= self.members(chat).keys()):
+            raise ValueError("Некорректные доли или участники.")
+        with self.db:
+            event = self.db.execute(
+                "INSERT INTO events(chat,token,payer) VALUES(?,?,?) "
+                "ON CONFLICT(chat,token) DO NOTHING", (chat, token, payer)
+            )
+            if not event.rowcount:
+                return False
+            self.db.executemany("INSERT INTO shares VALUES(?,?,?)", (
+                (event.lastrowid, user, amount) for user, amount in shares.items()
+            ))
+        return True
+
+    def debts(self, chat: int) -> list[tuple[int, int, int]]:
+        """Net opposite transfers per pair. Return (debtor, creditor, amount)."""
+        rows = self.db.execute("""
+            SELECT min(user,payer) AS lo, max(user,payer) AS hi,
+                   sum(CASE WHEN user<payer THEN amount ELSE -amount END) AS net
+            FROM shares JOIN events ON event=id WHERE chat=? AND user!=payer
+            GROUP BY lo,hi HAVING net!=0 ORDER BY lo,hi
+        """, (chat,))
+        return [(lo, hi, n) if n > 0 else (hi, lo, -n) for lo, hi, n in rows]
+
+    def version(self, chat: int) -> int:
+        return self.db.execute("SELECT coalesce(max(id),0) FROM events WHERE chat=?", (chat,)).fetchone()[0]
+
+    def settle(self, chat: int, debtor: int, creditor: int, version: int) -> bool:
+        """A recipient can acknowledge a full payment against a fresh balance."""
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if version == self.version(chat):
+                for sender, receiver, amount in self.debts(chat):
+                    if (sender, receiver) == (debtor, creditor):
+                        return self.record(chat, f"paid:{version}", debtor, {creditor: amount})
+        return False
+
+    def reminders(self, chat: int, enabled: bool):
+        with self.db:
+            sql = ("INSERT OR IGNORE INTO reminders VALUES(?)" if enabled
+                   else "DELETE FROM reminders WHERE chat=?")
+            self.db.execute(sql, (chat,))
+
+    def scheduled(self) -> list[int]:
+        return [chat for chat, in self.db.execute("SELECT chat FROM reminders")]
