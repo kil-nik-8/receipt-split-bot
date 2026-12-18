@@ -163,6 +163,51 @@ class TestBot(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bot.drafts, {})
         self.assertEqual(self.db.version(-10), 0)
 
+    async def test_private_ocr_only_feedback_and_edits(self):
+        self.msg.chat.type = self.update.effective_chat.type = "private"
+        self.update.effective_chat.id = 42
+        self.update.effective_user.id = 42
+        self.bot.allowed.add(42)
+        self.bot.scanner.scan.return_value = Receipt([Item("Чай", 100)] * 10, 900, 1100)
+        for cmd in ("/join", "/balance", "/remind", "/paid", "/help"):
+            self.msg.text = cmd
+            self.ctx.args = ["on"]
+            await self.bot.command(self.update, self.ctx)
+            self.assertNotIn("/join", self.msg.reply_text.call_args.args[0])
+        await self.bot.photo(self.update, self.ctx)
+        text = self.status.edit_text.call_args.args[0]
+        for part in ("строк 10", "Итог из текста · 9,00", "Итог по QR · 11,00", "меньше итога (QR) на 1,00"):
+            self.assertIn(part, text)
+        markup = self.status.edit_text.call_args.kwargs["reply_markup"]
+        self.assertEqual({b.callback_data.split(":")[0] for row in markup.inline_keyboard for b in row},
+                         {"page", "rate", "cancel"})
+        await self.press("save:0:0", 42)
+        query = await self.press(callback(markup, "page"), 42)
+        self.assertIn("10. Чай", query.edit_message_text.call_args.args[0])
+        await self.press("rate:1:1", 1)  # Someone else's draft
+        self.assertEqual(self.db.stats(42), {})
+        await self.press("rate:1:1", 42)
+        await self.press("rate:1:1", 42)  # Repeated click
+        await self.press("rate:2:0", 42)  # Forged second rating
+        self.msg.reply_to_message = self.status
+        for cmd in ("/item 10 3 Сок", "/total 12", "/stats"):
+            self.msg.text, *self.ctx.args = cmd.split()
+            await self.bot.command(self.update, self.ctx)
+        text = self.status.edit_text.call_args.args[0]
+        self.assertIn("10. Сок · 3,00", text)
+        self.assertIn("совпадает с итогом (вручную)", text)
+        self.assertIn("Ошибка в позициях · 1", self.msg.reply_text.call_args.args[0])
+        self.assertEqual(self.db.stats(42), {1: 1})
+        self.assertEqual(self.db.members(42), {})
+        self.assertEqual(self.db.version(42), 0)
+        self.assertEqual(self.db.scheduled(), [])
+
+    def test_private_empty_scan(self):
+        text, _ = Draft(42, "", Receipt([], None), private=True).private_preview()
+        self.assertIn("Позиции не найдены", text)
+        self.assertIn("Итог по QR · не найден", text)
+        self.assertNotIn("совпадает", text)
+
     async def test_disallowed_group(self):
         self.update.effective_chat.id = -11
         self.msg.caption = "/check@Bot"

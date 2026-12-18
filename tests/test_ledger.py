@@ -21,6 +21,14 @@ class TestLedger(unittest.TestCase):
             with self.assertRaises(ValueError):
                 split(amount, people)
 
+    def test_ocr_ratings_counted_separately(self):
+        for rating in (0, 0, 1, 2):
+            self.ledger.rate(42, rating)
+        self.assertEqual(self.ledger.stats(42), {0: 2, 1: 1, 2: 1})
+        self.assertEqual(self.ledger.stats(52), {})
+        self.assertEqual(self.ledger.members(42), {})
+        self.assertEqual(self.ledger.version(42), 0)
+
     def test_duplicate_and_isolation(self):
         ledger = self.ledger
         self.assertTrue(ledger.record(-1, "x", 10, {10: 20, 20: 20}))

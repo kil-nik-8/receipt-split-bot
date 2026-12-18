@@ -31,7 +31,22 @@ class Ledger:
                 amount INTEGER NOT NULL CHECK(amount >= 0), PRIMARY KEY(event, user)
             );
             CREATE TABLE IF NOT EXISTS reminders (chat INTEGER PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS ocr_stats (
+                chat INTEGER, rating INTEGER CHECK(rating BETWEEN 0 AND 2),
+                count INTEGER NOT NULL, PRIMARY KEY(chat, rating)
+            );
         """)
+
+    def rate(self, chat: int, rating: int):
+        """Store only counts. The active draft allows one vote per scan."""
+        with self.db:
+            self.db.execute(
+                "INSERT INTO ocr_stats VALUES(?,?,1) ON CONFLICT(chat,rating) "
+                "DO UPDATE SET count=count+1", (chat, rating)
+            )
+
+    def stats(self, chat: int) -> dict[int, int]:
+        return dict(self.db.execute("SELECT rating,count FROM ocr_stats WHERE chat=?", (chat,)))
 
     def join(self, chat: int, user: int, name: str):
         with self.db:

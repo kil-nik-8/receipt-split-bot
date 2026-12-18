@@ -34,6 +34,12 @@ EDIT = """Исправления отправляй ответом на черн
 /item 2 300 Чай — исправить строку
 /item 2 0 — удалить строку
 /item + 200 Сок — добавить позицию"""
+PRIVATE_HELP = """Пришли фото одного чека или файл JPEG/PNG. Я покажу позиции, цены и расхождение с итогом.
+В личном чате можно проверить распознавание без записи долгов. Кнопками оцени исходный результат.
+/stats — твои оценки распознавания
+
+""" + EDIT
+RATINGS = ("Всё верно", "Ошибка в позициях", "Ошибка итога")
 
 
 def parse_amount(value: str) -> int:
@@ -58,6 +64,8 @@ class Draft:
     page: int = 0
     revision: int = 0
     expires: float = field(default_factory=lambda: monotonic() + 86400)
+    private: bool = False
+    rating: int | None = None
 
     def __post_init__(self):
         self.items = list(self.receipt.items)
@@ -116,7 +124,8 @@ class Draft:
             # Changing or deleting a row can invalidate the existing assignments.
             self.claims.clear()
             self.by_item = False
-            self.page = 0
+            row = len(self.items) - 1 if index == "+" else min(int(index) - 1, len(self.items) - 1)
+            self.page = max(0, row) // PAGE if self.private else 0
         else:
             raise ValueError(EDIT)
         if not self.can_assign:
@@ -141,6 +150,50 @@ class Draft:
         else:
             raise ValueError("Кнопка устарела.")
         self.revision += 1
+
+    def private_preview(self):
+        start = self.page * PAGE
+        n = len(self.items)
+        lines = [f"Проверка чека · строк {n}"]
+        if n > PAGE:
+            lines.append(f"Строки {start + 1}–{min(start + PAGE, n)} из {n}")
+        for i, item in enumerate(self.items[start:start + PAGE], start + 1):
+            lines.append(f"{i}. {' '.join(item.name.split())[:180]} · {money(item.amount)}")
+        if not n:
+            lines.append("Позиции не найдены. Попробуй прислать более чёткое фото.")
+        lines.extend(["", f"Сумма позиций {money(self.subtotal)}"])
+        for label, amount in (("Итог из текста", self.receipt.total), ("Итог по QR", self.receipt.qr_total)):
+            lines.append(f"{label} · {money(amount) if amount is not None else 'не найден'}")
+        if self.receipt.total and self.receipt.qr_total and self.receipt.total != self.receipt.qr_total:
+            lines.append("⚠ Итоги по тексту и QR различаются.")
+        if self.total:
+            source = "QR" if self.receipt.qr_total else "текст"
+            if self.total != self.receipt.effective_total:
+                source = "вручную"
+                lines.append(f"Исправленный итог · {money(self.total)}")
+            delta = self.subtotal - self.total
+            if delta:
+                direction = "больше" if delta > 0 else "меньше"
+                lines.append(f"⚠ Сумма позиций {direction} итога ({source}) на {money(abs(delta))}.")
+            elif n:
+                lines.append(f"Сумма позиций совпадает с итогом ({source}).")
+        else:
+            lines.append("Укажи итог командой /total в ответ на это сообщение.")
+        lines += ["", EDIT]
+        keyboard, nav = [], []
+        if start:
+            nav.append(button("← Назад", f"page:{self.revision}:{self.page - 1}"))
+        if start + PAGE < n:
+            nav.append(button("Далее →", f"page:{self.revision}:{self.page + 1}"))
+        if nav:
+            keyboard.append(nav)
+        if self.rating is None:
+            lines.append("\nКак распознан исходный чек? Выбери одну оценку.")
+            keyboard += [[button(label, f"rate:{self.revision}:{i}")] for i, label in enumerate(RATINGS)]
+        else:
+            lines.append(f"\nОценка · {RATINGS[self.rating]}. Посмотреть все — /stats")
+        keyboard.append([button("Закрыть", f"cancel:{self.revision}:0")])
+        return "\n".join(lines), InlineKeyboardMarkup(keyboard)
 
     def preview(self, names: dict[int, str]):
         def key(label, action, arg=0):
@@ -259,11 +312,14 @@ class Bot:
             logging.warning("Receipt scan failed (%s)", type(exc).__name__)
             await status.edit_text("Не удалось прочитать фото. Попробуй более чёткий снимок JPEG/PNG.")
             return
-        self.ledger.join(chat, user.id, " ".join(user.full_name.split())[:24])
-        token = hashlib.sha256(receipt.receipt_id.encode() if receipt.receipt_id else data).hexdigest()
-        draft = Draft(user.id, token, receipt)
+        private = msg.chat.type == "private"
+        token = ""
+        if not private:
+            self.ledger.join(chat, user.id, " ".join(user.full_name.split())[:24])
+            token = hashlib.sha256(receipt.receipt_id.encode() if receipt.receipt_id else data).hexdigest()
+        draft = Draft(user.id, token, receipt, private=private)
         self.drafts[chat, status.message_id] = draft
-        text, keyboard = draft.preview(self.names(chat))
+        text, keyboard = draft.private_preview() if private else draft.preview(self.names(chat))
         await status.edit_text(text, reply_markup=keyboard)
 
     async def command(self, update, context):
@@ -280,7 +336,17 @@ class Bot:
                 )
             return
         args = context.args
-        if command == "join":
+        if command == "stats":
+            if msg.chat.type != "private":
+                await msg.reply_text("Статистика распознавания доступна в личном чате.")
+                return
+            counts = self.ledger.stats(chat)
+            lines = [f"Оценено распознаваний · {sum(counts.values())}"]
+            lines += [f"{label} · {counts.get(i, 0)}" for i, label in enumerate(RATINGS)]
+            await msg.reply_text("\n".join(lines))
+        elif msg.chat.type == "private" and command in ("join", "balance", "paid", "remind"):
+            await msg.reply_text(PRIVATE_HELP)
+        elif command == "join":
             self.ledger.join(chat, user.id, " ".join(user.full_name.split())[:24])
             await msg.reply_text("Готово. В открытом чеке нажми «Обновить».")
         elif command == "check":
@@ -320,10 +386,10 @@ class Bot:
             except ValueError as exc:
                 await msg.reply_text(str(exc))
                 return
-            text, keyboard = draft.preview(self.names(chat))
+            text, keyboard = draft.private_preview() if draft.private else draft.preview(self.names(chat))
             await reply.edit_text(text, reply_markup=keyboard)
         else:
-            await msg.reply_text(HELP)
+            await msg.reply_text(PRIVATE_HELP if msg.chat.type == "private" else HELP)
 
     async def publish(self, query, context, key, text, keyboard=None):
         # A stale callback acknowledgement must not hide a successful change.
@@ -350,18 +416,38 @@ class Bot:
             return
         action, rev, value, recipient = fields.groups()
         arg = int(value)
+        draft = self.drafts.get(key)
         if action == "paid":
-            if recipient != str(user) or not self.ledger.settle(chat, arg, user, int(rev)):
+            if (getattr(update.effective_chat, "type", None) == "private" or draft
+                    or recipient != str(user) or not self.ledger.settle(chat, arg, user, int(rev))):
                 await query.answer("Только получатель может отметить перевод. Проверь /paid.")
                 return
             await self.publish(query, context, key, "Возврат учтён.\n" + self.balance(chat))
             return
-        draft = self.drafts.get(key)
         if not draft or draft.expires < monotonic():
             await query.answer("Черновик закрыт. Пришли чек ещё раз.")
             return
         if draft.revision != int(rev) and action != "refresh":
             await query.answer("Чек изменился. Проверь его ещё раз.")
+            return
+        if draft.private:
+            if user != draft.owner:
+                await query.answer("Это чужой чек.")
+                return
+            if action == "cancel":
+                del self.drafts[key]
+                await self.publish(query, context, key, "Проверка завершена. Твои оценки — /stats")
+                return
+            if action == "rate" and draft.rating is None and arg < len(RATINGS):
+                self.ledger.rate(chat, arg)
+                draft.rating = arg
+                draft.revision += 1
+            elif action == "page" and arg * PAGE < len(draft.items):
+                draft.click(action, arg, user, {})
+            else:
+                await query.answer("Кнопка устарела.")
+                return
+            await self.publish(query, context, key, *draft.private_preview())
             return
         names = self.names(chat)
         if action in ("save", "cancel"):
@@ -413,11 +499,16 @@ class Bot:
         self.drafts = {k: v for k, v in self.drafts.items() if v.expires > monotonic()}
 
 
-def build_app(token: str, ledger: Ledger, allowed: set[int]):
+def build_app(token: str, ledger: Ledger, allowed: set[int], *, client=None):
     defaults = Defaults(link_preview_options=LinkPreviewOptions(is_disabled=True))
-    app = Application.builder().token(token).defaults(defaults).build()
+    builder = Application.builder()
+    if client is None:
+        builder = builder.token(token).defaults(defaults)
+    else:
+        builder = builder.bot(client)
+    app = builder.build()
     bot = Bot(ledger, allowed)
-    commands = ["start", "help", "check", "join", "balance", "paid", "total", "item", "remind", "id"]
+    commands = ["start", "help", "check", "join", "balance", "paid", "total", "item", "remind", "id", "stats"]
     normal = filters.UpdateType.MESSAGE
     app.add_handler(CommandHandler(commands, bot.command, filters=normal))
     app.add_handler(CallbackQueryHandler(bot.callback))
