@@ -17,20 +17,35 @@ class TestParser(unittest.TestCase):
     def test_multiplication_and_kopecks(self):
         r = parse(["Пицца 2 x 450,00 = 900,00", "Кофе 100.50*2", "Чай 2 × 90,00",
                    "Шоколад 0,325 х 49.90", "ИТОГО: 1 297,22 РУБ"])
-        self.assertEqual(r.items, [Item("Пицца", 90000), Item("Кофе", 20100),
-                                   Item("Чай", 18000), Item("Шоколад", 1622)])
+        self.assertEqual(r.items, [Item("Пицца", 90000, 2, 45000), Item("Кофе", 20100, 2, 10050),
+                                   Item("Чай", 18000, 2, 9000), Item("Шоколад", 1622)])
         self.assertTrue(r.matches)
 
     def test_multiline(self):
         r = parse(["Наименование Кол-во Сумма", "Гренки с сыром", "2 × 175,50 = 351,00",
                    "Фрукты 0,5 кг × 259,98", "=129,99 НДС 10%", "К ОПЛАТЕ", "=480,99"])
-        self.assertEqual(r.items, [Item("Гренки с сыром", 35100), Item("Фрукты", 12999)])
+        self.assertEqual(r.items, [Item("Гренки с сыром", 35100, 2, 17550), Item("Фрукты", 12999)])
         self.assertTrue(r.matches)
 
     def test_discount_not_a_payment_or_positive_item(self):
         r = parse(["Пельмени 350,00", "Купон -50,00", "Итог 300,00"])
         self.assertEqual(r.subtotal, 35000)
         self.assertFalse(r.matches)
+
+    def test_stray_tax_note_and_free_item(self):
+        r = parse(["Вода 0.00*3 шт. =0.00", "НДС не облагается",
+                   "Сырники НДС не облагается 120.00*2 шт. =240.00",
+                   "НДС не облагается", "НДС 0% =0.00", "Скидка =0.00", "ИТОГ =240.00"])
+        self.assertEqual(r.items, [Item("Вода", 0, 3, 0), Item("Сырники", 24000, 2, 12000)])
+        self.assertTrue(r.matches)
+
+    def test_quantity_unreadable_or_conflicts_with_printed_amount(self):
+        r = parse(["Подарок 8*0.000 шт. =0.00", "Морс 90.00*7 шт. =180.00", "ИТОГ 180.00"])
+        self.assertEqual(r.items, [Item("Подарок", 0), Item("Морс", 18000)])
+        self.assertTrue(r.matches)
+
+    def test_numeric_suffix_in_free_item_name(self):
+        self.assertEqual(parse(["Набор 12 0.00*2 шт. =0.00"]).items, [Item("Набор 12", 0, 2, 0)])
 
     def test_total_never_derived_from_items(self):
         r = parse(["Борщ 235,00"])

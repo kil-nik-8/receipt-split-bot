@@ -81,7 +81,7 @@ class Draft:
     @property
     def can_assign(self):
         return (self.total is not None and self.subtotal == self.total
-                and all(i.amount > 0 for i in self.items))
+                and all(i.amount >= 0 for i in self.items))
 
     def shares(self) -> dict[int, int]:
         if not self.by_item:
@@ -91,6 +91,8 @@ class Draft:
         # Round once per group. Otherwise the same person gets every odd kopeck.
         groups = Counter()
         for i, item in enumerate(self.items):
+            if item.amount == 0:
+                continue
             groups[frozenset(self.claims.get(i) or self.people)] += item.amount
         result = dict.fromkeys(self.people, 0)
         for group, cost in groups.items():
@@ -134,6 +136,8 @@ class Draft:
 
     def click(self, action: str, arg: int, user: int, names: dict[int, str]):
         if action == "item" and self.by_item and 0 <= arg < len(self.items):
+            if self.items[arg].amount == 0:
+                raise ValueError("Бесплатную позицию делить не нужно.")
             if user not in self.people:
                 raise ValueError("Попроси плательщика добавить тебя к чеку.")
             self.claims.setdefault(arg, set()).symmetric_difference_update({user})
@@ -158,11 +162,12 @@ class Draft:
         if n > PAGE:
             lines.append(f"Строки {start + 1}–{min(start + PAGE, n)} из {n}")
         for i, item in enumerate(self.items[start:start + PAGE], start + 1):
-            lines.append(f"{i}. {' '.join(item.name.split())[:180]} · {money(item.amount)}")
+            lines.append(f"{i}. {' '.join(item.name.split())[:180]} · {item.display_price()}")
         if not n:
             lines.append("Позиции не найдены. Попробуй прислать более чёткое фото.")
         lines.extend(["", f"Сумма позиций {money(self.subtotal)}"])
-        for label, amount in (("Итог из текста", self.receipt.total), ("Итог по QR", self.receipt.qr_total)):
+        for label, amount in (("Итог из текста", self.receipt.total),
+                              ("Итог по фискальному QR", self.receipt.qr_total)):
             lines.append(f"{label} · {money(amount) if amount is not None else 'не найден'}")
         if self.receipt.total and self.receipt.qr_total and self.receipt.total != self.receipt.qr_total:
             lines.append("⚠ Итоги по тексту и QR различаются.")
@@ -204,8 +209,8 @@ class Draft:
         start = self.page * PAGE
         claims = []
         for i, item in enumerate(self.items[start:start + PAGE], start):
-            text = f"{i + 1}. {' '.join(item.name.split())[:55]} · {money(item.amount)}"
-            if self.by_item:
+            text = f"{i + 1}. {' '.join(item.name.split())[:55]} · {item.display_price()}"
+            if self.by_item and item.amount > 0:
                 users = self.claims.get(i, set())
                 text += " · " + (", ".join(names[u] for u in sorted(users))[:90] or "всем")
                 claims.append(key(str(i + 1), "item", i))
@@ -220,14 +225,14 @@ class Draft:
                 lines.append("⚠ Исправленный итог отличается от QR.")
         if self.receipt.total and self.receipt.total != self.total:
             lines.append("⚠ На чеке распознано " + money(self.receipt.total))
-        if any(i.amount <= 0 for i in self.items):
-            lines.append("⚠ Есть скидка или неположительная сумма. Учти скидку в ценах или дели итог поровну.")
+        if any(i.amount < 0 for i in self.items):
+            lines.append("⚠ Есть отрицательная сумма. Учти скидку в ценах или дели итог поровну.")
         elif not self.can_assign:
             lines.append("⚠ Сверь суммы. Можно делить только итог поровну.")
         else:
             lines.append("Сумма позиций совпала с итогом. Проверь названия и цены.")
         if self.by_item:
-            lines.append("Нажимайте номера своих позиций. Без отметок — делим на всех выбранных.")
+            lines.append("Нажимайте номера своих позиций. Платные позиции без отметок делим на всех выбранных.")
             keyboard += [claims[i:i + 4] for i in range(0, len(claims), 4)]
         else:
             lines.append("Поровну между выбранными участниками.")

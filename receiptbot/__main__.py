@@ -13,7 +13,7 @@ from .parser import parse
 def preview(label: str, receipt: Receipt) -> str:
     lines = [label]
     for i, item in enumerate(receipt.items, 1):
-        lines.append(f"{i:>2}. {item.name}  ·  {money(item.amount)}")
+        lines.append(f"{i:>2}. {item.name}  ·  {item.display_price()}")
     if not receipt.items:
         lines.append("Позиции не найдены.")
     lines.append(f"Сумма позиций  {money(receipt.subtotal)}")

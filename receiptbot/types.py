@@ -6,6 +6,15 @@ from dataclasses import dataclass
 class Item:
     name: str
     amount: int
+    quantity: int | None = None
+    unit_price: int | None = None
+
+    def display_price(self) -> str:
+        if self.amount == 0:
+            return f"{self.quantity} шт. · Бесплатно" if self.quantity else "Бесплатно"
+        if self.quantity and self.quantity > 1 and self.unit_price is not None:
+            return f"{self.quantity} × {money(self.unit_price)} = {money(self.amount)}"
+        return money(self.amount)
 
 
 @dataclass(frozen=True)

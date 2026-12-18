@@ -86,6 +86,26 @@ class TestDraft(unittest.TestCase):
         d.click("person", 2, 1, NAMES)
         self.assertEqual(d.shares(), {1: 14950, 2: 14950})
 
+    def test_free_positions_visible_but_only_paid_rows_can_be_claimed(self):
+        receipt = Receipt([Item("Вода", 0), Item("Пицца", 128000, quantity=2, unit_price=64000)], 128000)
+        d = Draft(1, "abc", receipt)
+        self.assertTrue(d.can_assign)
+        d.click("person", 2, 1, NAMES)
+        d.click("mode", 0, 1, NAMES)
+        group_text, layout = d.preview(NAMES)
+        for text in (group_text, d.private_preview()[0]):
+            self.assertIn("1. Вода · Бесплатно", text.splitlines())
+            self.assertIn("2. Пицца · 2 × 640,00 ₽ = 1 280,00 ₽", text)
+            self.assertNotIn("⚠", text)
+        self.assertEqual([b.text for row in layout.inline_keyboard for b in row
+                          if b.callback_data.startswith("item:")], ["2"])
+        with self.assertRaises(ValueError):
+            d.click("item", 0, 2, NAMES)
+        d.click("item", 1, 2, NAMES)
+        self.assertEqual(d.shares(), {1: 0, 2: 128000})
+        d.correct("item", ["1", "0"])
+        self.assertEqual(d.items, receipt.items[1:])
+
     def test_pagination_and_owner_only(self):
         d = Draft(1, "abc", Receipt([Item("Сыр", 200)] * 100, 20000))
         with self.assertRaises(ValueError):
@@ -176,7 +196,8 @@ class TestBot(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("/join", self.msg.reply_text.call_args.args[0])
         await self.bot.photo(self.update, self.ctx)
         text = self.status.edit_text.call_args.args[0]
-        for part in ("строк 10", "Итог из текста · 9,00", "Итог по QR · 11,00", "меньше итога (QR) на 1,00"):
+        for part in ("строк 10", "Итог из текста · 9,00", "Итог по фискальному QR · 11,00",
+                     "меньше итога (QR) на 1,00"):
             self.assertIn(part, text)
         markup = self.status.edit_text.call_args.kwargs["reply_markup"]
         self.assertEqual({b.callback_data.split(":")[0] for row in markup.inline_keyboard for b in row},
@@ -205,7 +226,7 @@ class TestBot(unittest.IsolatedAsyncioTestCase):
     def test_private_empty_scan(self):
         text, _ = Draft(42, "", Receipt([], None), private=True).private_preview()
         self.assertIn("Позиции не найдены", text)
-        self.assertIn("Итог по QR · не найден", text)
+        self.assertIn("Итог по фискальному QR · не найден", text)
         self.assertNotIn("совпадает", text)
 
     async def test_disallowed_group(self):

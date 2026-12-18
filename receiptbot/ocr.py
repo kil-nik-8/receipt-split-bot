@@ -1,4 +1,5 @@
 """Local PaddleOCR inference via RapidOCR + ONNX Runtime. No remote OCR."""
+from copy import copy
 from hashlib import sha256
 from io import BytesIO
 from statistics import median
@@ -31,23 +32,55 @@ def fiscal_code(text: str) -> tuple[int | None, str | None]:
     return int(rub) * 100 + int(kop.ljust(2, "0")), sha256(f"{fn}/{i}/{fp}".encode()).hexdigest()
 
 
-def grouped_lines(boxes, texts) -> list[str]:
+def receipt_indices(boxes, texts, width):
+    """Ignore a clipped left slip only when a clear gutter separates the receipts."""
+    indices = list(range(len(texts)))
+    anchors = [i for i, t in enumerate(texts) if re.fullmatch(r"ИТОГО?[:.]?", t.strip(), re.I)]
+    if len(anchors) != 1:
+        return indices
+    bounds = [(min(p[0] for p in box), max(p[0] for p in box)) for box in boxes]
+    h = median(max(1, box[3][1] - box[0][1]) for box in boxes)
+    left = bounds[anchors[0]][0]
+    if not 0.05 * width < left < 0.45 * width:
+        return indices
+    aligned = sum(abs(x - left) < h for x, _ in bounds)
+    clipped = sum(x < h and right < left - h for x, right in bounds)
+    if aligned < 4 or clipped < 2 or any(x < left - h < right for x, right in bounds):
+        return indices
+    return [i for i in indices if bounds[i][1] >= left - h]
+
+
+def row_indices(boxes) -> list[list[int]]:
     """Group fragments after compensating for camera tilt."""
     fragments, slopes = [], []
-    for box, text in zip(boxes, texts):
+    for i, box in enumerate(boxes):
         (x0, y0), (x1, y1), (x2, y2), (x3, y3) = box
         h = max(1, (y2 + y3 - y0 - y1) / 2)
         if x1 - x0 > h * 3:
             slopes.append((y1 - y0 + y2 - y3) / (2 * (x1 - x0)))
-        fragments.append(((x0 + x1 + x2 + x3) / 4, (y0 + y1 + y2 + y3) / 4, h, text))
+        fragments.append(((x0 + x1 + x2 + x3) / 4, (y0 + y1 + y2 + y3) / 4, h, i))
     tilt = median(slopes) if slopes else 0
     rows = []
-    for y, x, height, text in sorted((y - tilt * x, x, h, t) for x, y, h, t in fragments):
+    for y, x, height, idx in sorted((y - tilt * x, x, h, i) for x, y, h, i in fragments):
         if not rows or y - median(z[1] for z in rows[-1]) > 0.51 * min(
                 height, median(z[2] for z in rows[-1])):
             rows.append([])
-        rows[-1].append((x, y, height, text))
-    return [" ".join(z[-1] for z in sorted(row)) for row in rows]
+        rows[-1].append((x, y, height, idx))
+    return [[z[-1] for z in sorted(row)] for row in rows]
+
+
+def grouped_lines(boxes, texts) -> list[str]:
+    return [" ".join(texts[i] for i in row) for row in row_indices(boxes)]
+
+
+def retry_crops(crop, numeric):
+    """Two complementary views of a single fragment on thermal paper."""
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)[1]
+    first = cv2.normalize(gray, None, 0, 255, cv2.NORM_MINMAX) if numeric else binary
+    return [cv2.resize(cv2.cvtColor(view, cv2.COLOR_GRAY2BGR), None, fx=scale, fy=1,
+                       interpolation=cv2.INTER_CUBIC)
+            for view, scale in ((first, 0.9 if numeric else 1.5), (binary, 1.8))]
 
 
 class Scanner:
@@ -69,6 +102,47 @@ class Scanner:
             "EngineConfig.onnxruntime.intra_op_num_threads": 3,
             "EngineConfig.onnxruntime.inter_op_num_threads": 1,
         })
+
+    def _refine(self, image, boxes, texts, scores, rows):
+        """Recheck ambiguous condensed type without replacing line totals."""
+        from rapidocr.main import get_rotate_crop_image
+        from rapidocr.ch_ppocr_rec.typings import TextRecInput
+
+        candidates = []
+        for row in rows:
+            if not any("=" in texts[i] for i in row) or any(
+                    re.fullmatch(r"ИТОГО?[:.]?", texts[i].strip(), re.I) for i in row):
+                continue
+            free = re.search(r"=\s*0[.,]00$", texts[row[-1]])
+            for i in row:
+                # Only retry a garbled multiplier before a separately printed zero.
+                label = scores[i] < 0.99 and re.fullmatch(r"[А-ЯЁ][А-ЯЁ -]{4,36}", texts[i])
+                multiplier = (free and i != row[-1] and scores[i] < 0.95
+                              and re.fullmatch(r"\d[\d*хx×., ]{2,14}0", texts[i])
+                              and not re.fullmatch(r"\d+[.,]\d{2}", texts[i]))
+                if label or multiplier:
+                    candidates.append(i)
+        if not candidates:
+            return
+        # Reuse the ONNX session. Fixed minimum padding makes small crops less
+        # sensitive to the width of other words in the batch.
+        recognize = copy(self.engine.text_rec)
+        recognize.rec_image_shape = [3, 48, 640]
+        crops = []
+        for i in candidates[:24]:
+            crop = get_rotate_crop_image(image, boxes[i].copy())
+            crops.append(retry_crops(crop, texts[i][0].isdigit()))
+        first, second = [recognize(TextRecInput(list(batch))) for batch in zip(*crops)]
+        for i, a, b, sa, sb in zip(candidates, first.txts, second.txts, first.scores, second.scores):
+            if a != b or min(sa, sb) < 0.90 or max(sa, sb) < 0.95:
+                continue
+            old = texts[i]
+            if old[0].isdigit():
+                if re.fullmatch(r"0[.,]00\s*[*хx×]\s*[1-9]\d{0,3}", a):
+                    texts[i] = a
+            elif (min(sa, sb) >= 0.95 and len(old) == len(a) and re.fullmatch(r"[А-ЯЁ -]+", a)
+                  and sum(x != y for x, y in zip(old, a)) == 1):
+                texts[i] = a
 
     def read(self, data: bytes) -> tuple[list[str], int | None, str | None]:
         if len(data) > 15_000_000:
@@ -96,8 +170,15 @@ class Scanner:
         # Compensate for condensed type on thermal paper before detection.
         wide = cv2.resize(bgr, None, fx=1.35, fy=1, interpolation=cv2.INTER_CUBIC)
         result = self.engine(wide)
-        lines = grouped_lines(result.boxes, result.txts) if result.txts else []
-        return lines, qr, key
+        if not result.txts:
+            return [], qr, key
+        indices = receipt_indices(result.boxes, result.txts, wide.shape[1])
+        boxes = [result.boxes[i] for i in indices]
+        texts = [result.txts[i] for i in indices]
+        rows = row_indices(boxes)
+        if result.scores is not None:
+            self._refine(wide, boxes, texts, [result.scores[i] for i in indices], rows)
+        return [" ".join(texts[i] for i in row) for row in rows], qr, key
 
     def scan(self, data: bytes) -> Receipt:
         from .parser import parse

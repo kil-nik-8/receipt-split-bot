@@ -67,6 +67,22 @@ def totals(lines: list[str]) -> tuple[int, int | None]:
     return end, positive.most_common(1)[0][0] if positive else None
 
 
+VAT_NOTE = re.compile(r"(?<!\w)Н[ДAА]С\s+не\s+облагается\b", re.I)
+PIECES = re.compile(r"[*x×х]\s*(\d{1,4})\s*(?:шт\.?)?\s*=?\s*$", re.I)
+ZERO_TAIL = re.compile(r"(?:\s+|^)\d+[*хx×.,][\d*хx×., ]*(?:шт\.?)?$", re.I)
+
+
+def as_item(name: str, amount: int, first, before: str, tail: str) -> Item:
+    """Expose quantity only when the multiplication agrees with the printed amount."""
+    qty = MULTIPLIER.search(before) or PIECES.search(tail)
+    if qty and qty[1].isdigit():
+        count = int(qty[1])
+        unit_price = kopecks(first.group())
+        if count > 1 and count * unit_price == amount:
+            return Item(name[:100], amount, count, unit_price)
+    return Item(name[:100], amount)
+
+
 def parse(lines: list[str], qr_total: int | None = None, receipt_id: str | None = None) -> Receipt:
     lines = [" ".join(line.split()) for line in lines if line.strip()]
     end, total = totals(lines)
@@ -74,6 +90,10 @@ def parse(lines: list[str], qr_total: int | None = None, receipt_id: str | None 
     pending = ""
     for i, line in enumerate(lines[:end]):
         # A tax label from the neighbouring line can be joined to the item.
+        line = " ".join(VAT_NOTE.sub(" ", line).split())
+        if not line:
+            pending = ""
+            continue
         line = re.sub(r"^Н[ДAА]С\s*\d+%\s*", "", line, flags=re.I)
         line = re.split(r"\s+Н[ДAА]С\b", line, flags=re.I)[0].strip()
         if META.match(line) or SERVICE.search(line):
@@ -109,6 +129,13 @@ def parse(lines: list[str], qr_total: int | None = None, receipt_id: str | None 
                 amount = int((amount * units).quantize(Decimal(1), rounding=ROUND_HALF_UP))
             elif re.match(r"^[*x×х]", suffix, re.I):
                 continue
-        if amount > 0:
-            items.append(Item(name[:100], amount))
+        tail = line[first.end():last.start()] if len(amounts) > 1 else line[first.end():]
+        if amount == 0:
+            # Keep clearly labelled free items, not zero VAT, payment or discount totals.
+            if "=" not in line or name == "Без названия":
+                continue
+            name = ZERO_TAIL.sub("", name).strip()
+            if len(LETTERS.findall(name)) < 2:
+                continue
+        items.append(as_item(name, amount, first, before, tail))
     return Receipt(items, total, qr_total, receipt_id)
