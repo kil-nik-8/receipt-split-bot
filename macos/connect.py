@@ -32,7 +32,9 @@ def owner(bot_id):
     path = DATA / "owner.json"
     if path.exists():
         record = json.loads(path.read_text())
-        if record["bot"] == bot_id:
+        if (isinstance(record, dict) and type(record.get("bot")) is int
+                and record["bot"] == bot_id and type(record.get("user")) is int
+                and record["user"] > 0):
             return record["user"]
     return None
 

@@ -1,0 +1,47 @@
+[Unit]
+Description=Shared receipt Telegram bot
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=12
+
+[Service]
+Type=simple
+User=receipt-split-bot
+Group=receipt-split-bot
+WorkingDirectory=/var/lib/receipt-split-bot
+LoadCredential=bot_token:/etc/receipt-split-bot/bot_token
+Environment=PYTHONPATH=/opt/receipt-split-bot/app
+Environment=MODEL_DIR=/opt/receipt-split-bot/models
+Environment=OCR_THREADS=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+Environment=PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/receipt-split-bot/venv/bin/python -P -m receiptbot.server
+Restart=on-failure
+RestartSec=30s
+RestartPreventExitStatus=78
+TimeoutStopSec=90s
+Nice=10
+CPUWeight=10
+CPUQuota=60%
+MemoryHigh=950M
+MemoryMax=1200M
+MemorySwapMax=128M
+OOMScoreAdjust=600
+TasksMax=64
+UMask=0077
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/receipt-split-bot/data
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+PrivateTmp=yes
+PrivateDevices=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

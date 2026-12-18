@@ -1,4 +1,5 @@
 from io import BytesIO
+import os
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
@@ -17,6 +18,37 @@ def rect(x, y, w=60, h=15, slope=0.1):
 
 
 class TestOCR(TestCase):
+    def test_scanner_threads(self):
+        with (
+            patch.dict(os.environ),
+            patch("receiptbot.ocr.cv2.setNumThreads") as cv_threads,
+            patch("receiptbot.ocr.cv2.getNumThreads", return_value=1) as cv_count,
+            patch("receiptbot.ocr.weights", return_value={"det": "det", "rec": "rec"}),
+            patch("rapidocr.RapidOCR") as engine,
+        ):
+            os.environ.pop("OCR_THREADS", None)
+            Scanner()
+            cv_threads.assert_not_called()
+            params = engine.call_args.kwargs["params"]
+            self.assertEqual(params["EngineConfig.onnxruntime.intra_op_num_threads"], 3)
+
+            os.environ["OCR_THREADS"] = "1"
+            Scanner()
+            cv_threads.assert_called_once_with(1)
+            params = engine.call_args.kwargs["params"]
+            self.assertEqual(params["EngineConfig.onnxruntime.intra_op_num_threads"], 1)
+            self.assertEqual(params["EngineConfig.onnxruntime.inter_op_num_threads"], 1)
+            self.assertFalse(params["EngineConfig.onnxruntime.enable_cpu_mem_arena"])
+
+            cv_count.return_value = 12
+            Scanner()
+            cv_threads.assert_called_with(0)
+
+            for value in ("0", "-1", "invalid"):
+                os.environ["OCR_THREADS"] = value
+                with self.assertRaisesRegex(ValueError, "OCR_THREADS"):
+                    Scanner()
+
     def test_qr(self):
         total, code = fiscal_code(CODE)
         self.assertEqual(total, 12050)

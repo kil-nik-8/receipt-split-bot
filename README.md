@@ -36,6 +36,8 @@ python -m receiptbot "/путь/к/чеку.jpg"
 
 Для локальной установки с автозапуском и привязкой одного личного чата см. [руководство для macOS](macos/README.md).
 
+Для переноса уже подключённого бота на Ubuntu см. [запуск через systemd, проверку и восстановление](deploy/README.md).
+
 ## Подключить Telegram без автозапуска
 
 1. Создайте бота в [@BotFather](https://t.me/BotFather) командой `/newbot`. Добавьте в группу без прав администратора. Оставьте включённым [режим приватности](https://core.telegram.org/bots/features#privacy-mode).

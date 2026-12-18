@@ -4,6 +4,7 @@ from hashlib import sha256
 from io import BytesIO
 from statistics import median
 from urllib.parse import parse_qs
+import os
 import re
 
 import cv2
@@ -90,6 +91,15 @@ class Scanner:
 
         rt.disable_telemetry_events()
         rt.set_default_logger_severity(3)
+        threads = 3
+        if (configured := os.getenv("OCR_THREADS")) is not None:
+            if not re.fullmatch(r"[1-9][0-9]*", configured):
+                raise ValueError("OCR_THREADS должен быть положительным целым числом")
+            threads = min(int(configured), os.cpu_count() or 1)
+            cv2.setNumThreads(threads)
+            # The macOS GCD backend ignores positive limits. Zero disables its pool.
+            if threads == 1 and cv2.getNumThreads() != 1:
+                cv2.setNumThreads(0)
         files = weights()
         self.engine = RapidOCR(params={
             "Global.log_level": "error",
@@ -99,8 +109,9 @@ class Scanner:
             "Det.box_thresh": 0.37,
             "Det.mean": [0.485, 0.456, 0.406], "Det.std": [0.229, 0.224, 0.225],
             "Rec.model_path": files["rec"], "Rec.rec_img_shape": [3, 48, 192],
-            "EngineConfig.onnxruntime.intra_op_num_threads": 3,
+            "EngineConfig.onnxruntime.intra_op_num_threads": threads,
             "EngineConfig.onnxruntime.inter_op_num_threads": 1,
+            "EngineConfig.onnxruntime.enable_cpu_mem_arena": False,
         })
 
     def _refine(self, image, boxes, texts, scores, rows):
@@ -169,6 +180,8 @@ class Scanner:
                 break
         # Compensate for condensed type on thermal paper before detection.
         wide = cv2.resize(bgr, None, fx=1.35, fy=1, interpolation=cv2.INTER_CUBIC)
+        # Release preprocessing buffers before ONNX allocates its activation tensors.
+        del img, bgr, gray
         result = self.engine(wide)
         if not result.txts:
             return [], qr, key

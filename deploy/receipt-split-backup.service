@@ -1,0 +1,22 @@
+[Unit]
+Description=Local daily backup of the shared receipt ledger
+
+[Service]
+Type=oneshot
+User=receipt-split-bot
+Group=receipt-split-bot
+WorkingDirectory=/var/lib/receipt-split-bot
+ExecStart=/opt/receipt-split-bot/venv/bin/python -I -B /opt/receipt-split-bot/app/deploy/backup.py
+UMask=0077
+Nice=15
+CPUQuota=20%
+MemoryMax=128M
+TimeoutStartSec=90
+NoNewPrivileges=yes
+PrivateNetwork=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/receipt-split-bot/backups
+PrivateDevices=yes
+PrivateTmp=yes
+CapabilityBoundingSet=

@@ -23,3 +23,7 @@ models/
 *.pdf
 *.part
 *.sqlite3-*
+bot_token
+ledger-*.zip
+owner.json
+groups-*.json
