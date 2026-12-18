@@ -1,4 +1,4 @@
-"""One shared ballot per group receipt. All prices are integer kopecks."""
+"""One shared ballot per expense or group receipt. All prices are integer kopecks."""
 from collections import Counter
 from dataclasses import dataclass
 
@@ -72,7 +72,8 @@ def navigation(page, size, count, key):
 def summary(draft, names):
     shares = draft.shares()
     payer = draft.owner
-    lines = [f"Итого {money(draft.total)} · плательщик {names[payer]}",
+    title = f"{draft.expense_name} ·" if draft.expense_name else "Итого"
+    lines = [f"{title} {money(draft.total)} · плательщик {names[payer]}",
              f"Доля плательщика · {money(shares.get(payer, 0))}"]
     for user in sorted(shares):
         if user != payer and shares[user]:
@@ -82,12 +83,21 @@ def summary(draft, names):
     return lines
 
 
+def participant_buttons(draft, names, key):
+    people = [key(("✓ " if u in draft.people else "○ ") + n, "person", u)
+              for u, n in list(names.items())[:40]]
+    return [[key("Участвую / выйти", "participate")]] + [
+        people[i:i + 2] for i in range(0, len(people), 2)
+    ]
+
+
 def preview(draft, names):
     def key(label, action, arg=0):
         # Votes survive other people's votes, but never a changed set of options.
         rev = draft.generation if action in ("item", "participate") else draft.revision
         return button(label, f"{action}:{rev}:{arg}")
 
+    cancel = key("Отменить расход" if draft.expense_name else "Отменить чек", "cancel")
     if draft.reviewing:
         entries = summary(draft, names)
         start = draft.page * RESULT_PAGE
@@ -95,13 +105,20 @@ def preview(draft, names):
                  "", "Голосование закрыто. Долги ещё не записаны."]
         keyboard = navigation(draft.page, RESULT_PAGE, len(entries) - 2, key)
         keyboard += [[key("Вернуться к выбору", "reopen")],
-                     [key("Подтвердить расчёт", "save"), key("Отменить чек", "cancel")]]
+                     [key("Подтвердить расчёт", "save"), cancel]]
         return "\n".join(lines), InlineKeyboardMarkup(keyboard)
 
     start = draft.page * PAGE
-    title = "Кто что заказал?" if draft.by_item else "Делим поровну"
-    lines = [title, f"Платит {names[draft.owner]} · {money(draft.total) if draft.total else 'укажи /total'}"]
-    keyboard = []
+    if draft.expense_name:
+        lines = [f"{draft.expense_name} · {money(draft.total)}", f"Плательщик — {names[draft.owner]}",
+                 "", "Делим поровну. Плательщик отмечает людей по имени и может убрать себя.",
+                 "Чтобы присоединиться, нажми «Участвую / выйти»."]
+    else:
+        title = "Кто что заказал?" if draft.by_item else "Делим поровну"
+        lines = [title, f"Платит {names[draft.owner]} · {money(draft.total) if draft.total else 'укажи /total'}"]
+
+    keyboard = [] if draft.by_item else participant_buttons(draft, names, key)
+    count = 0
     if draft.by_item:
         lines += ["Отметьте свои блюда. Повторное нажатие снимает голос.",
                   "Общее блюдо делится между всеми, кто его отметил.", ""]
@@ -117,7 +134,7 @@ def preview(draft, names):
             voters = names_line(users, names) if users else "не выбрано"
             lines.append(f"{label} · {money(option.amount)} — {voters}")
             keyboard.append([key(option.button_text(len(users)), "item", i)])
-    else:
+    elif not draft.expense_name:
         count = len(draft.items)
         for i, item in enumerate(draft.items[start:start + PAGE], start + 1):
             lines.append(f"{i}. {' '.join(item.name.split())[:55]} · {item.display_price()}")
@@ -127,16 +144,12 @@ def preview(draft, names):
         if not draft.can_assign:
             lines.append("⚠ Проверь итог и строки. Голосование откроется, когда суммы совпадут.")
         lines.append("Нажмите «Участвую / выйти», чтобы изменить свой выбор. Плательщик может менять состав.")
-        keyboard.append([key("Участвую / выйти", "participate")])
-        people = [key(("✓ " if u in draft.people else "○ ") + n, "person", u)
-                  for u, n in list(names.items())[:40]]
-        keyboard += [people[i:i + 2] for i in range(0, len(people), 2)]
     if count > PAGE:
         lines.append(f"Страница {draft.page + 1} из {(count + PAGE - 1) // PAGE}")
     keyboard += navigation(draft.page, PAGE, count, key)
     if draft.receipt.qr_total and draft.receipt.qr_total != draft.total:
         lines.append("⚠ Исправленный итог отличается от QR · " + money(draft.receipt.qr_total))
-    if draft.receipt.total and draft.receipt.total != draft.total:
+    if not draft.expense_name and draft.receipt.total and draft.receipt.total != draft.total:
         lines.append("⚠ На чеке распознано " + money(draft.receipt.total))
 
     shares = draft.shares() if draft.total and (draft.by_item or draft.people) else {}
@@ -147,10 +160,15 @@ def preview(draft, names):
         totals = " · ".join(f"{names[u]} {money(shares[u])}" for u in sorted(shares))
         lines.append("\nПо участникам\n" + (totals if len(totals) <= 950 else
                      f"Участвуют {len(shares)} чел. Полный список в итогах."))
-    if shares and not draft.unclaimed:
+    if draft.expense_name and not draft.has_transfer(shares):
+        lines.append("\nВыбери, кто вернёт деньги плательщику.")
+    elif shares and not draft.unclaimed:
         keyboard.append([key("Подвести итог", "review")])
     if draft.can_assign:
         keyboard.append([key("Делить поровну" if draft.by_item else "По позициям", "mode")])
-    lines.append("\nПлательщик может исправить чек ответом /item или /total. Правки сбросят голоса.")
-    keyboard.append([key("Обновить", "refresh"), key("Отменить чек", "cancel")])
+    if draft.expense_name:
+        lines.append("\nЧтобы изменить сумму, ответь /total и укажи новую сумму. Выбор сбросится.")
+    else:
+        lines.append("\nПлательщик может исправить чек ответом /item или /total. Правки сбросят голоса.")
+    keyboard.append([key("Обновить", "refresh"), cancel])
     return "\n".join(lines), InlineKeyboardMarkup(keyboard)

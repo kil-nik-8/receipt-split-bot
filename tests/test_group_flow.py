@@ -56,7 +56,7 @@ class OfflineTelegram(BaseRequest):
 
 
 class GroupFlowTest(IsolatedAsyncioTestCase):
-    async def test_group_photo_votes_review_and_confirmation(self):
+    async def connected_group(self):
         root = Path(self.enterContext(TemporaryDirectory()))
         for module in (service, connect):
             self.enterContext(patch.object(module, "DATA", root))
@@ -68,7 +68,6 @@ class GroupFlowTest(IsolatedAsyncioTestCase):
         app = build_app("", db, allowed, client=client, group_sharing=True)
         service.add_pairing(app, allowed, BOT["username"])
         scanner = app.bot_data["receipt_bot"].scanner = Mock()
-        scanner.scan.return_value = Receipt([Item("Чай", 12501), Item("Сырники", 21000)], 33501)
         await self.enterAsyncContext(app)
         await app.post_init(app)
         await app.start()
@@ -79,7 +78,8 @@ class GroupFlowTest(IsolatedAsyncioTestCase):
             n = next(ids)
             msg = {"message_id": n, "date": 1, "chat": CHAT, "from": OWNER, **fields}
             if "text" in msg:
-                msg["entities"] = [dict(type="bot_command", offset=0, length=len(msg["text"]))]
+                command = msg["text"].split()[0]
+                msg["entities"] = [dict(type="bot_command", offset=0, length=len(command))]
             await app.process_update(Update.de_json(dict(update_id=n, message=msg), client))
 
         async def press(user, action, arg=0):
@@ -92,6 +92,11 @@ class GroupFlowTest(IsolatedAsyncioTestCase):
 
         await message(text="/connect@split_test_bot")
         self.assertIn(CHAT["id"], allowed)
+        return api, db, scanner, message, press
+
+    async def test_group_photo_votes_review_and_confirmation(self):
+        api, db, scanner, message, press = await self.connected_group()
+        scanner.scan.return_value = Receipt([Item("Чай", 12501), Item("Сырники", 21000)], 33501)
         await message(text="/check@split_test_bot")
         self.assertIn("фото", api.last["text"])
         await message(reply_to_message=api.last, photo=[dict(FILE, width=80, height=80)])
@@ -109,3 +114,34 @@ class GroupFlowTest(IsolatedAsyncioTestCase):
         self.assertEqual(db.debts(CHAT["id"]), [(FRIEND["id"], OWNER["id"], 27250)])
         await message(text="/balance@split_test_bot")
         self.assertIn("Лёша → Маша", api.last["text"])
+
+    async def test_group_expense_without_photo_through_settlement(self):
+        api, db, scanner, message, press = await self.connected_group()
+        chat = CHAT["id"]
+        await message(text="/expense@split_test_bot 1 200,50 Такси до дома")
+        self.assertIn("Такси до дома", api.last["text"])
+        self.assertIn("1 200,50", api.last["text"])
+        await press(FRIEND, "participate")
+        self.assertIn("600,25", api.last["text"])
+        self.assertEqual(db.version(chat), 0)
+        await press(OWNER, "review")
+        self.assertIn("Такси до дома", api.last["text"])
+        self.assertIn("Лёша → Маша", api.last["text"])
+        self.assertIn("600,25", api.last["text"])
+        self.assertEqual(db.version(chat), 0)
+        await press(FRIEND, "save")
+        self.assertEqual(db.version(chat), 0)
+        await press(OWNER, "save")
+        self.assertIn("Такси до дома", api.last["text"])
+        self.assertEqual(db.debts(chat), [(FRIEND["id"], OWNER["id"], 60025)])
+        await message(text="/balance@split_test_bot")
+        self.assertIn("Лёша → Маша", api.last["text"])
+        self.assertIn("600,25", api.last["text"])
+        await message(text="/paid@split_test_bot")
+        await press(FRIEND, "paid", FRIEND["id"])
+        self.assertEqual(db.debts(chat), [(FRIEND["id"], OWNER["id"], 60025)])
+        await press(OWNER, "paid", FRIEND["id"])
+        self.assertEqual(db.debts(chat), [])
+        await message(text="/balance@split_test_bot")
+        self.assertIn("Долгов нет", api.last["text"])
+        scanner.scan.assert_not_called()

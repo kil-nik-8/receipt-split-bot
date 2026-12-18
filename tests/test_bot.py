@@ -155,6 +155,91 @@ class TestBot(unittest.IsolatedAsyncioTestCase):
         await self.bot.callback(self.update, self.ctx)
         return self.update.callback_query
 
+    async def expense(self, message_id=15, args="1250,01 Аренда дома"):
+        self.msg.chat.id = self.update.effective_chat.id
+        self.msg.message_id = message_id
+        self.msg.sender_chat = None
+        self.msg.text = "/expense " + args
+        self.ctx.args = args.split()
+        await self.bot.command(self.update, self.ctx)
+        return self.msg.reply_text.call_args
+
+    async def test_expense_payer_can_exclude_self_and_assign_others(self):
+        response = await self.expense()
+        draft = self.bot.drafts[-10, 7]
+        self.assertEqual(draft.people, {1})
+        self.assertNotIn("чек", response.args[0].lower())
+        self.assertNotIn("/item", response.args[0])
+        buttons = response.kwargs["reply_markup"].inline_keyboard
+        self.assertFalse(any(b.callback_data.startswith(("review:", "item:", "mode:"))
+                             for row in buttons for b in row))
+        await self.press("review:0:0", 1)
+        await self.press("person:0:3", 2)
+        self.assertFalse(draft.reviewing)
+        self.assertEqual(draft.people, {1})
+        await self.press("person:0:1", 1)
+        await self.press("person:1:2", 1)
+        await self.press("person:2:3", 1)
+        await self.press("review:3:0", 1)
+        self.assertEqual(draft.shares(), {2: 62501, 3: 62500})
+        await self.press("save:4:0", 1)
+        await self.press("save:4:0", 1)
+        self.assertEqual(self.db.debts(-10), [(2, 1, 62501), (3, 1, 62500)])
+        self.assertEqual(self.db.version(-10), 1)
+
+    async def test_expense_idempotence_and_two_identical_trips(self):
+        for message_id, expected in ((15, 5000), (15, 5000), (16, 10000)):
+            await self.expense(message_id, "100 Такси")
+            await self.press("participate:0:0", 2)
+            await self.press("review:1:0", 1)
+            await self.press("save:2:0", 1)
+            self.assertEqual(self.db.debts(-10), [(2, 1, expected)])
+        self.assertTrue(self.db.record(-10, "receipt", 2, {1: 3000}))
+        self.assertEqual(self.db.debts(-10), [(2, 1, 7000)])
+
+    async def test_expense_correction_stale_vote_and_cancellation(self):
+        await self.expense()
+        draft = self.bot.drafts[-10, 7]
+        await self.press("participate:0:0", 2)
+        self.update.effective_user.id = 1
+        self.msg.reply_to_message = self.status
+        self.msg.text, self.ctx.args = "/item + 30 Чай", ["+", "30", "Чай"]
+        await self.bot.command(self.update, self.ctx)
+        self.assertEqual(draft.items, [])
+        self.assertEqual(draft.people, {1, 2})
+        self.msg.text, self.ctx.args = "/total 510", ["510"]
+        await self.bot.command(self.update, self.ctx)
+        text = self.status.edit_text.call_args.args[0]
+        self.assertIn("510,00", text)
+        self.assertIn("Аренда дома", text)
+        self.assertNotIn("распознано", text)
+        await self.press("participate:0:0", 2)
+        self.assertEqual(draft.people, {1})
+        await self.press("cancel:2:0", 2)
+        self.assertIn((-10, 7), self.bot.drafts)
+        await self.press("cancel:2:0", 1)
+        self.assertFalse(self.bot.drafts)
+        self.assertEqual(self.db.version(-10), 0)
+
+    async def test_expense_validates_amount_and_group_before_joining(self):
+        self.update.effective_user.id = 42
+        self.update.effective_chat.id = -20
+        await self.expense()
+        self.msg.reply_text.assert_not_called()
+        self.update.effective_chat.id = -10
+        for invalid in ("", "0", "-100", "3 20 Такси"):
+            reply = await self.expense(args=invalid)
+            self.assertIn("/expense", reply.args[0])
+            self.assertNotIn("reply_markup", reply.kwargs)
+        self.assertNotIn(42, self.db.members(-10))
+        self.msg.chat.type = "private"
+        self.update.effective_chat.id = 42
+        self.bot.allowed.add(42)
+        reply = await self.expense()
+        self.assertIn("группе", reply.args[0])
+        self.assertEqual(self.db.members(42), {})
+        self.assertFalse(self.bot.drafts)
+
     async def test_reply_only_review_and_confirm(self):
         await self.bot.photo(self.update, self.ctx)
         self.bot.scanner.scan.assert_not_called()

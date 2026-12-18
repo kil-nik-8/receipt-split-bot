@@ -16,15 +16,19 @@ from telegram import ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, Lin
 from telegram.error import InvalidToken, TelegramError
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, Defaults, MessageHandler, filters
 
+from .amounts import parse_amount, parse_expense
 from .ledger import Ledger, split
 from .types import Item, Receipt, money
 from .voting import PAGE, RESULT_PAGE, button, portions, preview, summary, tally
 
-HELP = """Отправь /check и ответь фотографией чека. Плательщик — автор фото.
-Каждый отмечает свои блюда кнопками. Повторное нажатие снимает голос.
-Общее блюдо делится между проголосовавшими. Когда все выбрали, плательщик нажимает «Подвести итог» и проверяет суммы. До подтверждения долги не изменятся.
+HELP = """Как разделить расходы в группе
 
-/check — запросить фото
+/expense 1200 Такси — разделить сумму без чека. Автор команды оплатил расход. Отметьте участников кнопками.
+/check — отправить фото чека в ответ. Каждый отмечает свои блюда. Общее блюдо делится между теми, кто его выбрал.
+
+Плательщик нажимает «Подвести итог» и проверяет суммы. Долги изменятся только после подтверждения.
+
+/join — добавиться в список участников
 /balance — кто кому должен
 /paid — отметить полученный перевод
 /remind on или /remind off — напоминания в группе
@@ -37,16 +41,10 @@ EDIT = """Исправления отправляй ответом на черн
 PRIVATE_HELP = """Пришли фото одного чека или файл JPEG/PNG. Я покажу позиции, цены и расхождение с итогом.
 В личном чате можно проверить распознавание без записи долгов. Кнопками оцени исходный результат.
 /stats — твои оценки распознавания
+Для расхода без чека напиши в группе /expense 1200 Такси.
 
 """ + EDIT
 RATINGS = ("Всё верно", "Ошибка в позициях", "Ошибка итога")
-
-
-def parse_amount(value: str) -> int:
-    if not re.fullmatch(r"[0-9]{1,8}([.,][0-9]{1,2})?", value):
-        raise ValueError("Укажи рубли без пробелов, например 250,50.")
-    rub, _, kop = value.replace(",", ".").partition(".")
-    return int(rub) * 100 + int(kop.ljust(2, "0"))
 
 
 def display_name(user):
@@ -71,6 +69,7 @@ class Draft:
     expires: float = field(default_factory=lambda: monotonic() + 86400)
     private: bool = False
     rating: int | None = None
+    expense_name: str | None = None
 
     def __post_init__(self):
         self.items = list(self.receipt.items)
@@ -87,7 +86,7 @@ class Draft:
 
     @property
     def can_assign(self):
-        return (self.total is not None and self.subtotal == self.total
+        return (self.expense_name is None and self.total is not None and self.subtotal == self.total
                 and all(i.amount >= 0 for i in self.items))
 
     @property
@@ -112,12 +111,17 @@ class Draft:
             raise ValueError("Сверь итог и позиции.")
         return tally(self.options, self.claims, self.owner)
 
+    def has_transfer(self, shares: dict[int, int]) -> bool:
+        return any(u != self.owner and n > 0 for u, n in shares.items())
+
     def validated_shares(self):
         if not self.total or (not self.by_item and not self.people):
             raise ValueError("Укажи сумму и участников.")
         if self.unclaimed:
             raise ValueError("Сначала отметьте все платные позиции.")
         shares = self.shares()
+        if self.expense_name and not self.has_transfer(shares):
+            raise ValueError("Выбери, кто должен вернуть деньги плательщику.")
         if sum(shares.values()) != self.total:
             raise ValueError("Сумма долей не совпадает с итогом.")
         return shares
@@ -127,6 +131,8 @@ class Draft:
             raise ValueError("Сначала нажми «Вернуться к выбору».")
         if self.shared_to:
             raise ValueError("Чек уже отправлен. Исправь его ответом в группе.")
+        if self.expense_name and (command != "total" or len(args) != 1):
+            raise ValueError("У расхода нет позиций. Чтобы изменить сумму, ответь /total 1200,50.")
         if command == "total" and len(args) == 1:
             total = parse_amount(args[0])
             if not total:
@@ -181,7 +187,7 @@ class Draft:
         elif action == "participate" and not self.by_item:
             self.people.symmetric_difference_update({user})
         elif user != self.owner:
-            raise ValueError("Управлять чеком может только плательщик.")
+            raise ValueError("Управлять расчётом может только плательщик.")
         elif action == "review":
             self.validated_shares()
             self.reviewing = True
@@ -330,6 +336,27 @@ class Bot:
         text, keyboard = draft.private_preview() if private else draft.preview(self.names(chat))
         await status.edit_text(text, reply_markup=keyboard)
 
+    async def expense(self, msg, user, args):
+        if msg.chat.type not in ("group", "supergroup"):
+            await msg.reply_text("Отправь команду в подключённой группе, например /expense 1200 Такси.")
+            return
+        if msg.sender_chat:
+            await msg.reply_text("Отправь команду от своего имени, чтобы я знал, кто заплатил.")
+            return
+        try:
+            amount, name = parse_expense(args)
+        except ValueError as exc:
+            await msg.reply_text(str(exc))
+            return
+        chat = msg.chat.id
+        # A redelivered command is the same expense. Two identical taxi rides are not.
+        token = f"expense:{msg.message_id}"
+        draft = Draft(user.id, token, Receipt([], amount), expense_name=name)
+        self.ledger.join(chat, user.id, display_name(user))
+        text, keyboard = draft.preview(self.names(chat))
+        sent = await msg.reply_text(text, reply_markup=keyboard)
+        self.drafts[chat, sent.message_id] = draft
+
     async def command(self, update, context):
         msg, chat, user = update.message, update.effective_chat.id, update.effective_user
         command = msg.text.split()[0].split("@")[0][1:].lower()
@@ -344,7 +371,9 @@ class Bot:
                 )
             return
         args = context.args
-        if command == "stats":
+        if command == "expense":
+            await self.expense(msg, user, args)
+        elif command == "stats":
             if msg.chat.type != "private":
                 await msg.reply_text("Статистика распознавания доступна в личном чате.")
                 return
@@ -356,7 +385,7 @@ class Bot:
             await msg.reply_text(PRIVATE_HELP)
         elif command == "join":
             self.ledger.join(chat, user.id, display_name(user))
-            await msg.reply_text("Готово. В открытом чеке нажми «Обновить».")
+            await msg.reply_text("Готово. В открытом расчёте нажми «Обновить».")
         elif command == "check":
             await msg.reply_text("Пришли фото чека в ответ.", do_quote=True, reply_markup=ForceReply(selective=True))
         elif command == "balance":
@@ -479,12 +508,12 @@ class Bot:
             await self.publish(query, context, key, "Возврат учтён.\n" + self.balance(chat))
             return
         if not draft or draft.expires < monotonic():
-            await query.answer("Черновик закрыт. Пришли чек ещё раз.")
+            await query.answer("Черновик закрыт. Проверь /balance перед повторной отправкой.")
             return
         vote = action in ("item", "participate")
         version = draft.generation if vote else draft.revision
         if version != int(rev) and action != "refresh":
-            await query.answer("Чек изменился. Проверь его ещё раз.")
+            await query.answer("Расчёт изменился. Проверь его ещё раз.")
             return
         if draft.private:
             if user != draft.owner:
@@ -529,7 +558,8 @@ class Bot:
             if user != draft.owner:
                 await query.answer("Доступно только плательщику.")
                 return
-            messages = ["Чек отменён."]
+            kind = "Расход" if draft.expense_name else "Чек"
+            messages = [f"{kind} отменён."]
             if action == "save":
                 if not draft.reviewing:
                     await query.answer("Сначала подведи итог и проверь доли.")
@@ -539,13 +569,13 @@ class Bot:
                 except ValueError as exc:
                     await query.answer(str(exc))
                     return
-                if not any(u != user and amount for u, amount in shares.items()):
+                if not draft.has_transfer(shares):
                     messages = ["\n".join(summary(draft, names))]
                 elif self.ledger.record(chat, draft.token, user, shares):
-                    lines = ["Чек учтён", *summary(draft, names), "Все долги — /balance"]
+                    lines = [f"{kind} учтён", *summary(draft, names), "Все долги — /balance"]
                     messages = ["\n".join(lines[i:i + RESULT_PAGE]) for i in range(0, len(lines), RESULT_PAGE)]
                 else:
-                    messages = ["Этот чек уже учтён."]
+                    messages = [f"Этот {kind.lower()} уже учтён."]
             del self.drafts[key]
             await self.publish(query, context, key, messages[0])
             for message in messages[1:]:
@@ -597,7 +627,7 @@ def build_app(token: str, ledger: Ledger, allowed: set[int], *, client=None, gro
     app = builder.build()
     bot = Bot(ledger, allowed, group_sharing=group_sharing)
     app.bot_data["receipt_bot"] = bot
-    commands = ["start", "help", "check", "join", "balance", "paid", "total", "item", "remind", "id", "stats"]
+    commands = ["start", "help", "check", "expense", "join", "balance", "paid", "total", "item", "remind", "id", "stats"]
     normal = filters.UpdateType.MESSAGE
     app.add_handler(CommandHandler(commands, bot.command, filters=normal))
     app.add_handler(CallbackQueryHandler(bot.callback))
