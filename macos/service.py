@@ -10,7 +10,7 @@ from pathlib import Path
 from telegram import LinkPreviewOptions, Update
 from telegram.error import Conflict, InvalidToken
 from telegram.ext import (
-    ApplicationHandlerStop, CommandHandler, Defaults, ExtBot, TypeHandler,
+    ApplicationHandlerStop, CommandHandler, Defaults, ExtBot, TypeHandler, filters,
 )
 
 from receiptbot.bot import PRIVATE_HELP, build_app
@@ -22,8 +22,26 @@ from .secret import read_token
 def status(state, bot=None):
     info = {"at": int(time.time()), "state": state, "pid": os.getpid()}
     if bot is not None:
-        info.update(bot=bot.id, username=bot.username, paired=bool(owner(bot.id)))
+        info.update(bot=bot.id, username=bot.username, paired=bool(owner(bot.id)),
+                    can_join_groups=getattr(bot, "can_join_groups", None))
     write_file(DATA / "status.json", info)
+
+
+def groups_file(bot_id):
+    return DATA / f"groups-{bot_id}.json"
+
+
+def linked_groups(bot_id, user_id):
+    """Only restore groups authorized by this bot's current paired account."""
+    try:
+        record = json.loads(groups_file(bot_id).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    if (not isinstance(record, dict) or type(record.get("owner")) is not int
+            or record["owner"] != user_id or not isinstance(record.get("groups"), list)
+            or not all(type(chat) is int and chat < 0 for chat in record["groups"])):
+        return set()
+    return set(record["groups"])
 
 
 class LocalBot(ExtBot):
@@ -39,6 +57,12 @@ class LocalBot(ExtBot):
 
 
 def add_pairing(app, allowed, expected):
+    def activate(bot_id, user_id):
+        allowed.clear()
+        if user_id:
+            allowed.add(user_id)
+            allowed.update(linked_groups(bot_id, user_id))
+
     async def ready(application):
         bot = application.bot
         if bot.username.casefold() != expected.casefold():
@@ -49,9 +73,7 @@ def add_pairing(app, allowed, expected):
             status("webhook", bot)
             application.stop_running()
             return
-        current = owner(bot.id)
-        if current:
-            allowed.add(current)
+        activate(bot.id, owner(bot.id))
         status("ready", bot)
 
     async def start(update, context):
@@ -60,17 +82,54 @@ def add_pairing(app, allowed, expected):
                 or len(context.args) != 1):
             return
         if claim(context.args[0], context.bot.id, user.id):
-            allowed.add(user.id)
+            activate(context.bot.id, user.id)
             status("polling", context.bot)
             await update.message.reply_text("Этот Mac подключён.\n\n" + PRIVATE_HELP)
             raise ApplicationHandlerStop
+
+    async def group(update, context):
+        chat, user, bot = update.effective_chat, update.effective_user, context.bot
+        if (chat.type not in ("group", "supergroup") or chat.id >= 0 or not user or user.is_bot
+                or user.id not in allowed or user.id != owner(bot.id) or update.message.sender_chat):
+            return
+        command = update.message.text.split()[0].split("@")[0].lower()
+        if (command == "/start" and context.args != ["split"]) or (command != "/start" and context.args):
+            return
+        groups = {c for c in allowed if c < 0}
+        disconnect = command == "/disconnect"
+        if disconnect:
+            groups.discard(chat.id)
+            # Revoke access immediately even when the file system is unavailable.
+            allowed.discard(chat.id)
+            if hasattr(app, "bot_data") and "receipt_bot" in app.bot_data:
+                app.bot_data["receipt_bot"].forget_chat(chat.id)
+        else:
+            groups.add(chat.id)
+        try:
+            write_file(groups_file(bot.id), {"owner": user.id, "groups": sorted(groups)})
+        except OSError:
+            text = ("Доступ закрыт до перезапуска. Не удалось сохранить отключение. Повтори /disconnect."
+                    if disconnect else "Не удалось сохранить подключение на Mac. Повтори /connect.")
+        else:
+            if disconnect:
+                text = "Группа отключена. Черновики закрыты, записанные долги сохранены."
+            else:
+                allowed.add(chat.id)
+                text = (f"Группа подключена. Отправьте /check@{bot.username} и ответьте на запрос "
+                        "фотографией чека. Каждый сможет отметить свои позиции.\n"
+                        f"Владелец может отключить группу командой /disconnect@{bot.username}.")
+        await update.message.reply_text(text)
+        raise ApplicationHandlerStop
 
     async def guard(update, context):
         if not update.effective_chat or update.effective_chat.id not in allowed:
             raise ApplicationHandlerStop
 
     app.post_init = ready
-    app.add_handler(CommandHandler("start", start), group=-2)
+    normal = filters.UpdateType.MESSAGE
+    app.add_handler(CommandHandler("start", start, filters=normal & filters.ChatType.PRIVATE), group=-2)
+    app.add_handler(CommandHandler(["start", "connect", "disconnect"], group,
+                                   filters=normal & filters.ChatType.GROUPS), group=-2)
     app.add_handler(TypeHandler(Update, guard), group=-1)
 
 
@@ -84,8 +143,8 @@ def run():
         token = read_token()
         client = LocalBot(token, defaults=Defaults(link_preview_options=LinkPreviewOptions(is_disabled=True)))
         ledger = Ledger(str(DATA / "ledger.sqlite3"))
-        allowed = {int(s) for s in os.getenv("ALLOWED_CHAT_IDS", "").split(",") if s.strip()}
-        app = build_app(token, ledger, allowed, client=client)
+        allowed = set()
+        app = build_app(token, ledger, allowed, client=client, group_sharing=True)
         add_pairing(app, allowed, expected)
         app.run_polling(allowed_updates=["message", "callback_query"],
                         drop_pending_updates=False, timeout=10, bootstrap_retries=0)

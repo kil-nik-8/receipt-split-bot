@@ -18,11 +18,11 @@ from telegram.ext import Application, CallbackQueryHandler, CommandHandler, Defa
 
 from .ledger import Ledger, split
 from .types import Item, Receipt, money
+from .voting import PAGE, RESULT_PAGE, button, portions, preview, summary, tally
 
-PAGE = 8
-HELP = """Пришли фото одного чека или файл JPEG/PNG. В группе отправь его ответом на сообщение бота.
-Плательщик — автор фото. Каждый участник один раз пишет /join в этой группе.
-После проверки выбери участников и способ деления. Пока ты не подтвердишь, долги не изменятся.
+HELP = """Отправь /check и ответь фотографией чека. Плательщик — автор фото.
+Каждый отмечает свои блюда кнопками. Повторное нажатие снимает голос.
+Общее блюдо делится между проголосовавшими. Когда все выбрали, плательщик нажимает «Подвести итог» и проверяет суммы. До подтверждения долги не изменятся.
 
 /check — запросить фото
 /balance — кто кому должен
@@ -49,8 +49,8 @@ def parse_amount(value: str) -> int:
     return int(rub) * 100 + int(kop.ljust(2, "0"))
 
 
-def button(label: str, data: str):
-    return InlineKeyboardButton(label, callback_data=data)
+def display_name(user):
+    return " ".join(user.full_name.split())[:24] or str(user.id)
 
 
 @dataclass
@@ -60,7 +60,12 @@ class Draft:
     receipt: Receipt
     people: set[int] = field(default_factory=set)
     claims: dict[int, set[int]] = field(default_factory=dict)
-    by_item: bool = False
+    by_item: bool = field(init=False)
+    reviewing: bool = False
+    generation: int = 0
+    share_enabled: bool = False
+    destinations: dict[int, str] = field(default_factory=dict)
+    shared_to: str | None = None
     page: int = 0
     revision: int = 0
     expires: float = field(default_factory=lambda: monotonic() + 86400)
@@ -73,6 +78,8 @@ class Draft:
         if self.total is not None and self.total <= 0:
             self.total = None
         self.people.add(self.owner)
+        self.options = portions(self.items)
+        self.by_item = not self.private and self.can_assign
 
     @property
     def subtotal(self):
@@ -83,24 +90,43 @@ class Draft:
         return (self.total is not None and self.subtotal == self.total
                 and all(i.amount >= 0 for i in self.items))
 
+    @property
+    def unclaimed(self):
+        if not self.by_item:
+            return 0
+        return sum(1 for i, opt in enumerate(self.options) if opt.amount > 0 and not self.claims.get(i))
+
+    @property
+    def page_count(self):
+        if self.reviewing:
+            size = RESULT_PAGE
+            count = sum(u != self.owner and amount > 0 for u, amount in self.shares().items())
+        else:
+            size, count = PAGE, len(self.options if self.by_item else self.items)
+        return max(1, (count + size - 1) // size)
+
     def shares(self) -> dict[int, int]:
         if not self.by_item:
             return split(self.total, self.people)
         if not self.can_assign:
             raise ValueError("Сверь итог и позиции.")
-        # Round once per group. Otherwise the same person gets every odd kopeck.
-        groups = Counter()
-        for i, item in enumerate(self.items):
-            if item.amount == 0:
-                continue
-            groups[frozenset(self.claims.get(i) or self.people)] += item.amount
-        result = dict.fromkeys(self.people, 0)
-        for group, cost in groups.items():
-            for user, amount in split(cost, group).items():
-                result[user] += amount
-        return result
+        return tally(self.options, self.claims, self.owner)
+
+    def validated_shares(self):
+        if not self.total or (not self.by_item and not self.people):
+            raise ValueError("Укажи сумму и участников.")
+        if self.unclaimed:
+            raise ValueError("Сначала отметьте все платные позиции.")
+        shares = self.shares()
+        if sum(shares.values()) != self.total:
+            raise ValueError("Сумма долей не совпадает с итогом.")
+        return shares
 
     def correct(self, command: str, args: list[str]):
+        if self.reviewing:
+            raise ValueError("Сначала нажми «Вернуться к выбору».")
+        if self.shared_to:
+            raise ValueError("Чек уже отправлен. Исправь его ответом в группе.")
         if command == "total" and len(args) == 1:
             total = parse_amount(args[0])
             if not total:
@@ -118,39 +144,57 @@ class Draft:
             elif re.fullmatch("[0-9]{1,4}", index) and 1 <= int(index) <= len(self.items):
                 i = int(index) - 1
                 if amount:
-                    self.items[i] = Item(name or self.items[i].name, amount)
+                    original = self.items[i]
+                    self.items[i] = (Item(name or original.name, amount, original.quantity, original.unit_price)
+                                     if amount == original.amount else Item(name or original.name, amount))
                 else:
                     self.items.pop(i)
             else:
                 raise ValueError(EDIT)
-            # Changing or deleting a row can invalidate the existing assignments.
-            self.claims.clear()
-            self.by_item = False
             row = len(self.items) - 1 if index == "+" else min(int(index) - 1, len(self.items) - 1)
             self.page = max(0, row) // PAGE if self.private else 0
         else:
             raise ValueError(EDIT)
-        if not self.can_assign:
-            self.by_item = False
+        self.options = portions(self.items)
+        self.claims.clear()
+        self.destinations.clear()
+        self.people = {self.owner}
+        self.by_item = not self.private and self.can_assign
+        if not self.private:
+            self.page = 0
+        self.generation += 1
         self.revision += 1
 
     def click(self, action: str, arg: int, user: int, names: dict[int, str]):
-        if action == "item" and self.by_item and 0 <= arg < len(self.items):
-            if self.items[arg].amount == 0:
-                raise ValueError("Бесплатную позицию делить не нужно.")
-            if user not in self.people:
-                raise ValueError("Попроси плательщика добавить тебя к чеку.")
-            self.claims.setdefault(arg, set()).symmetric_difference_update({user})
-        elif action == "page" and 0 <= arg * PAGE < len(self.items):
+        if action == "page" and 0 <= arg < self.page_count:
             self.page = arg
+        elif action == "reopen" and self.reviewing and user == self.owner:
+            self.reviewing = False
+            self.page = 0
+            self.generation += 1
+        elif self.reviewing:
+            raise ValueError("Голосование закрыто. Вернуться к выбору может плательщик.")
+        elif action == "item" and self.by_item and 0 <= arg < len(self.options):
+            if self.options[arg].amount <= 0:
+                raise ValueError("Бесплатную позицию делить не нужно.")
+            self.claims.setdefault(arg, set()).symmetric_difference_update({user})
+        elif action == "participate" and not self.by_item:
+            self.people.symmetric_difference_update({user})
         elif user != self.owner:
             raise ValueError("Управлять чеком может только плательщик.")
-        elif action == "person" and arg in names:
+        elif action == "review":
+            self.validated_shares()
+            self.reviewing = True
+            self.page = 0
+            self.generation += 1
+        elif action == "person" and not self.by_item and arg in names:
             self.people.symmetric_difference_update({arg})
-            for users in self.claims.values():
-                users.discard(arg)
         elif action == "mode" and self.can_assign:
+            if self.by_item:
+                self.people = set(self.shares())
             self.by_item = not self.by_item
+            self.page = 0
+            self.generation += 1
         else:
             raise ValueError("Кнопка устарела.")
         self.revision += 1
@@ -184,7 +228,8 @@ class Draft:
                 lines.append(f"Сумма позиций совпадает с итогом ({source}).")
         else:
             lines.append("Укажи итог командой /total в ответ на это сообщение.")
-        lines += ["", EDIT]
+        if not self.shared_to:
+            lines += ["", EDIT]
         keyboard, nav = [], []
         if start:
             nav.append(button("← Назад", f"page:{self.revision}:{self.page - 1}"))
@@ -197,81 +242,37 @@ class Draft:
             keyboard += [[button(label, f"rate:{self.revision}:{i}")] for i, label in enumerate(RATINGS)]
         else:
             lines.append(f"\nОценка · {RATINGS[self.rating]}. Посмотреть все — /stats")
+        if self.shared_to:
+            lines.append(f"\nГолосование отправлено в «{self.shared_to}». Правки доступны в группе.")
+        elif self.share_enabled:
+            if self.can_assign:
+                keyboard.insert(0, [button("Разделить с друзьями", f"groups:{self.revision}:0")])
+            else:
+                lines.append("\nЧтобы открыть голосование, исправь расхождение в суммах.")
         keyboard.append([button("Закрыть", f"cancel:{self.revision}:0")])
         return "\n".join(lines), InlineKeyboardMarkup(keyboard)
 
     def preview(self, names: dict[int, str]):
-        def key(label, action, arg=0):
-            return button(label, f"{action}:{self.revision}:{arg}")
-
-        lines = [f"Черновик · платит {names[self.owner]}"]
-        keyboard = []
-        start = self.page * PAGE
-        claims = []
-        for i, item in enumerate(self.items[start:start + PAGE], start):
-            text = f"{i + 1}. {' '.join(item.name.split())[:55]} · {item.display_price()}"
-            if self.by_item and item.amount > 0:
-                users = self.claims.get(i, set())
-                text += " · " + (", ".join(names[u] for u in sorted(users))[:90] or "всем")
-                claims.append(key(str(i + 1), "item", i))
-            lines.append(text)
-        if not self.items:
-            lines.append("Позиции не найдены. Проверь итог или пришли более чёткое фото.")
-        lines.append(f"Сумма позиций {money(self.subtotal)}")
-        lines.append(f"К оплате {money(self.total) if self.total else '— укажи /total'}")
-        if self.receipt.qr_total:
-            lines.append("По QR " + money(self.receipt.qr_total))
-            if self.receipt.qr_total != self.total:
-                lines.append("⚠ Исправленный итог отличается от QR.")
-        if self.receipt.total and self.receipt.total != self.total:
-            lines.append("⚠ На чеке распознано " + money(self.receipt.total))
-        if any(i.amount < 0 for i in self.items):
-            lines.append("⚠ Есть отрицательная сумма. Учти скидку в ценах или дели итог поровну.")
-        elif not self.can_assign:
-            lines.append("⚠ Сверь суммы. Можно делить только итог поровну.")
-        else:
-            lines.append("Сумма позиций совпала с итогом. Проверь названия и цены.")
-        if self.by_item:
-            lines.append("Нажимайте номера своих позиций. Платные позиции без отметок делим на всех выбранных.")
-            keyboard += [claims[i:i + 4] for i in range(0, len(claims), 4)]
-        else:
-            lines.append("Поровну между выбранными участниками.")
-        nav = []
-        if start > 0:
-            nav.append(key("← Назад", "page", self.page - 1))
-        if start + PAGE < len(self.items):
-            nav.append(key(f"Далее · всего {len(self.items)}", "page", self.page + 1))
-        if nav:
-            keyboard.append(nav)
-        shares = self.shares() if self.people and self.total else {}
-        summary = " · ".join(f"{names[u]} {money(shares[u])}" for u in sorted(shares))
-        if 0 < len(summary) < 1600:
-            lines.append(summary)
-        buttons = []
-        for user, name in names.items():
-            label = ("✓ " if user in self.people else "○ ") + name
-            if len(summary) >= 1600 and user in shares:
-                label += " " + money(shares[user])
-            buttons.append(key(label, "person", user))
-        keyboard += [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
-        if len(names) == 1:
-            lines.append("Для деления в группе друзьям нужно написать /join, затем нажми «Обновить».")
-        if self.can_assign:
-            keyboard.append([key("Делить поровну" if self.by_item else "По позициям", "mode")])
-        lines.append("Исправить ответом /total или /item. Правка строки сбрасывает выбор позиций.")
-        keyboard.append([key("Обновить", "refresh"), key("Отменить", "cancel")])
-        if any(u != self.owner and amount for u, amount in shares.items()):
-            keyboard.append([key(f"Подтвердить · {money(self.total)}", "save")])
-        return "\n".join(lines), InlineKeyboardMarkup(keyboard)
+        return preview(self, names)
 
 
 class Bot:
-    def __init__(self, ledger: Ledger, allowed: set[int]):
+    def __init__(self, ledger: Ledger, allowed: set[int], *, group_sharing=False):
         self.ledger = ledger
         self.allowed = allowed
+        self.group_sharing = group_sharing
         self.drafts: dict[tuple[int, int], Draft] = {}
         self.lock = asyncio.Lock()
         self.scanner = None
+        self.access_version = Counter()
+
+    def forget_chat(self, chat):
+        self.access_version[chat] += 1
+        for key in list(self.drafts):
+            if key[0] == chat:
+                del self.drafts[key]
+            else:
+                self.drafts[key].destinations.pop(chat, None)
 
     def scan(self, data: bytes):
         if self.scanner is None:
@@ -307,6 +308,7 @@ class Bot:
         if media.file_size and media.file_size > 10 * 1024 * 1024:
             await msg.reply_text("Отправь фото до 10 МБ.")
             return
+        version = self.access_version[chat]
         status = await msg.reply_text("Читаю чек…")
         try:
             async with self.lock:
@@ -317,12 +319,13 @@ class Bot:
             logging.warning("Receipt scan failed (%s)", type(exc).__name__)
             await status.edit_text("Не удалось прочитать фото. Попробуй более чёткий снимок JPEG/PNG.")
             return
+        if not self.accept(update) or version != self.access_version[chat]:
+            return
         private = msg.chat.type == "private"
-        token = ""
         if not private:
-            self.ledger.join(chat, user.id, " ".join(user.full_name.split())[:24])
-            token = hashlib.sha256(receipt.receipt_id.encode() if receipt.receipt_id else data).hexdigest()
-        draft = Draft(user.id, token, receipt, private=private)
+            self.ledger.join(chat, user.id, display_name(user))
+        token = hashlib.sha256(receipt.receipt_id.encode() if receipt.receipt_id else data).hexdigest()
+        draft = Draft(user.id, token, receipt, private=private, share_enabled=private and self.group_sharing)
         self.drafts[chat, status.message_id] = draft
         text, keyboard = draft.private_preview() if private else draft.preview(self.names(chat))
         await status.edit_text(text, reply_markup=keyboard)
@@ -352,7 +355,7 @@ class Bot:
         elif msg.chat.type == "private" and command in ("join", "balance", "paid", "remind"):
             await msg.reply_text(PRIVATE_HELP)
         elif command == "join":
-            self.ledger.join(chat, user.id, " ".join(user.full_name.split())[:24])
+            self.ledger.join(chat, user.id, display_name(user))
             await msg.reply_text("Готово. В открытом чеке нажми «Обновить».")
         elif command == "check":
             await msg.reply_text("Пришли фото чека в ответ.", do_quote=True, reply_markup=ForceReply(selective=True))
@@ -394,12 +397,58 @@ class Bot:
             text, keyboard = draft.private_preview() if draft.private else draft.preview(self.names(chat))
             await reply.edit_text(text, reply_markup=keyboard)
         else:
-            await msg.reply_text(PRIVATE_HELP if msg.chat.type == "private" else HELP)
+            if self.group_sharing and msg.chat.type == "private":
+                await msg.reply_text(PRIVATE_HELP + "\n\nПосле проверки нажми «Разделить с друзьями».",
+                                     reply_markup=InlineKeyboardMarkup([[self.connect_button(context)]]))
+            else:
+                await msg.reply_text(PRIVATE_HELP if msg.chat.type == "private" else HELP)
 
-    async def publish(self, query, context, key, text, keyboard=None):
+    @staticmethod
+    def connect_button(context):
+        return InlineKeyboardButton("Подключить группу",
+                                    url=f"https://t.me/{context.bot.username}?startgroup=split")
+
+    async def choose_group(self, draft, context):
+        draft.destinations.clear()
+        draft.revision += 1
+        keyboard = []
+        for chat in sorted(c for c in self.allowed if c < 0):
+            try:
+                group = await context.bot.get_chat(chat)
+            except TelegramError:
+                continue
+            title = " ".join((group.title or str(chat)).split())[:42]
+            draft.destinations[chat] = title
+        counts = Counter(draft.destinations.values())
+        for chat, title in draft.destinations.items():
+            label = title if counts[title] == 1 else f"{title} ({chat})"
+            keyboard.append([button(f"Отправить в «{label}»", f"share:{draft.revision}:{-chat}")])
+        keyboard += [[self.connect_button(context)],
+                     [button("Обновить список", f"groups:{draft.revision}:0"),
+                      button("К чеку", f"back:{draft.revision}:0")]]
+        prompt = (f"Чек на {money(draft.total)}. Куда отправить голосование?\n"
+                  "Группа увидит позиции, суммы и имя плательщика. Фото останется в личке.\n"
+                  "Если группы нет, подключи её и обнови список.")
+        return prompt, InlineKeyboardMarkup(keyboard)
+
+    async def share(self, draft, chat, user, context):
+        """Publish only a checked list after an explicit destination choice."""
+        if chat not in draft.destinations or chat not in self.allowed or chat >= 0:
+            raise ValueError("Сначала выбери подключённую группу.")
+        group = Draft(user.id, draft.token, Receipt(list(draft.items), draft.total))
+        payer = display_name(user)
+        text, keyboard = group.preview({user.id: payer})
+        message = await context.bot.send_message(chat, text, reply_markup=keyboard)
+        self.ledger.join(chat, user.id, payer)
+        self.drafts[chat, message.message_id] = group
+        draft.shared_to = draft.destinations[chat]
+        draft.destinations.clear()
+        draft.revision += 1
+
+    async def publish(self, query, context, key, text, keyboard=None, *, notice=None):
         # A stale callback acknowledgement must not hide a successful change.
         with suppress(TelegramError):
-            await query.answer()
+            await query.answer(notice)
         options = {"reply_markup": keyboard} if keyboard is not None else {}
         try:
             await query.edit_message_text(text, **options)
@@ -432,7 +481,9 @@ class Bot:
         if not draft or draft.expires < monotonic():
             await query.answer("Черновик закрыт. Пришли чек ещё раз.")
             return
-        if draft.revision != int(rev) and action != "refresh":
+        vote = action in ("item", "participate")
+        version = draft.generation if vote else draft.revision
+        if version != int(rev) and action != "refresh":
             await query.answer("Чек изменился. Проверь его ещё раз.")
             return
         if draft.private:
@@ -443,7 +494,25 @@ class Bot:
                 del self.drafts[key]
                 await self.publish(query, context, key, "Проверка завершена. Твои оценки — /stats")
                 return
-            if action == "rate" and draft.rating is None and arg < len(RATINGS):
+            if (action in ("groups", "share", "back") and draft.share_enabled
+                    and self.group_sharing and chat == user and draft.can_assign and not draft.shared_to):
+                if action == "groups":
+                    await self.publish(query, context, key, *await self.choose_group(draft, context))
+                    return
+                if action == "back":
+                    draft.destinations.clear()
+                    draft.revision += 1
+                else:
+                    try:
+                        await self.share(draft, -arg, update.effective_user, context)
+                    except ValueError as exc:
+                        await query.answer(str(exc))
+                        return
+                    except TelegramError:
+                        await query.answer("Не смог подтвердить отправку. Проверь группу и права бота.",
+                                           show_alert=True)
+                        return
+            elif action == "rate" and draft.rating is None and arg < len(RATINGS):
                 self.ledger.rate(chat, arg)
                 draft.rating = arg
                 draft.revision += 1
@@ -455,27 +524,32 @@ class Bot:
             await self.publish(query, context, key, *draft.private_preview())
             return
         names = self.names(chat)
+        notice = None
         if action in ("save", "cancel"):
             if user != draft.owner:
                 await query.answer("Доступно только плательщику.")
                 return
-            result = "Чек отменён."
+            messages = ["Чек отменён."]
             if action == "save":
-                if not draft.total or not draft.people - {user}:
-                    await query.answer("Укажи сумму и участников.")
+                if not draft.reviewing:
+                    await query.answer("Сначала подведи итог и проверь доли.")
                     return
-                shares = draft.shares()
+                try:
+                    shares = draft.validated_shares()
+                except ValueError as exc:
+                    await query.answer(str(exc))
+                    return
                 if not any(u != user and amount for u, amount in shares.items()):
-                    await query.answer("Другие участники ничего не должны.")
-                    return
-                if self.ledger.record(chat, draft.token, user, shares):
-                    result = f"Чек учтён · {money(draft.total)}. Платит {names[user]}.\n"
-                    result += "\n".join(f"{names[u]} · {money(n)}" for u, n in shares.items())
-                    result += "\nПосмотреть долги — /balance"
+                    messages = ["\n".join(summary(draft, names))]
+                elif self.ledger.record(chat, draft.token, user, shares):
+                    lines = ["Чек учтён", *summary(draft, names), "Все долги — /balance"]
+                    messages = ["\n".join(lines[i:i + RESULT_PAGE]) for i in range(0, len(lines), RESULT_PAGE)]
                 else:
-                    result = "Этот чек уже учтён."
+                    messages = ["Этот чек уже учтён."]
             del self.drafts[key]
-            await self.publish(query, context, key, result)
+            await self.publish(query, context, key, messages[0])
+            for message in messages[1:]:
+                await context.bot.send_message(chat, message)
             return
         if action == "refresh":
             # Keep current callbacks when the roster has not changed.
@@ -489,8 +563,17 @@ class Bot:
             except ValueError as exc:
                 await query.answer(str(exc))
                 return
+            if vote:
+                self.ledger.join(chat, user, display_name(update.effective_user))
+                names = self.names(chat)
+                if action == "item":
+                    selected = user in draft.claims[arg]
+                    notice = "Выбрано" if selected else "Выбор снят"
+                    notice += f" · твоя сумма {money(draft.shares().get(user, 0))}"
+                else:
+                    notice = "Ты участвуешь" if user in draft.people else "Ты больше не участвуешь"
             text, keyboard = draft.preview(names)
-        await self.publish(query, context, key, text, keyboard)
+        await self.publish(query, context, key, text, keyboard, notice=notice)
 
     async def remind(self, context):
         for chat in self.ledger.scheduled():
@@ -504,7 +587,7 @@ class Bot:
         self.drafts = {k: v for k, v in self.drafts.items() if v.expires > monotonic()}
 
 
-def build_app(token: str, ledger: Ledger, allowed: set[int], *, client=None):
+def build_app(token: str, ledger: Ledger, allowed: set[int], *, client=None, group_sharing=False):
     defaults = Defaults(link_preview_options=LinkPreviewOptions(is_disabled=True))
     builder = Application.builder()
     if client is None:
@@ -512,7 +595,8 @@ def build_app(token: str, ledger: Ledger, allowed: set[int], *, client=None):
     else:
         builder = builder.bot(client)
     app = builder.build()
-    bot = Bot(ledger, allowed)
+    bot = Bot(ledger, allowed, group_sharing=group_sharing)
+    app.bot_data["receipt_bot"] = bot
     commands = ["start", "help", "check", "join", "balance", "paid", "total", "item", "remind", "id", "stats"]
     normal = filters.UpdateType.MESSAGE
     app.add_handler(CommandHandler(commands, bot.command, filters=normal))

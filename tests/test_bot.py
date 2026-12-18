@@ -28,9 +28,9 @@ class TestDraft(unittest.TestCase):
 
     def test_rounding_once_per_group(self):
         d = Draft(1, "abc", Receipt([Item("Чай", 10001)] * 3, 30003))
-        d.click("person", 2, 1, NAMES)
-        d.click("person", 3, 1, NAMES)
-        d.click("mode", 0, 1, NAMES)
+        for i in range(3):
+            for user in NAMES:
+                d.click("item", i, user, NAMES)
         self.assertEqual(d.shares(), {1: 10001, 2: 10001, 3: 10001})
 
     def test_money(self):
@@ -44,19 +44,23 @@ class TestDraft(unittest.TestCase):
 
     def test_line_shares_and_corrections(self):
         d = Draft(1, "abc", RECEIPT)
-        d.click("person", 2, 1, NAMES)
-        d.click("person", 3, 1, NAMES)
-        d.click("mode", 0, 1, NAMES)
+        self.assertTrue(d.by_item)
         d.click("item", 0, 2, NAMES)
         d.click("item", 0, 3, NAMES)
+        self.assertEqual(d.shares(), {1: 0, 2: 4525, 3: 4525})
+        with self.assertRaisesRegex(ValueError, "все платные"):
+            d.click("review", 0, 1, NAMES)
+        for u in NAMES:
+            d.click("item", 1, u, NAMES)
         self.assertEqual(d.shares(), {1: 4167, 2: 4167 + 4525, 3: 4166 + 4525})
-        d.click("person", 2, 1, NAMES)
+        for i in (0, 1):
+            d.click("item", i, 2, NAMES)
         self.assertEqual(d.shares(), {1: 6250, 3: 9050 + 6250})
         with self.assertRaises(ValueError):
-            d.click("item", 0, 2, NAMES)
+            d.click("review", 0, 2, NAMES)
         d.correct("item", ["1", "90.5", "Чай", "с", "молоком"])
         self.assertEqual(d.items[0].name, "Чай с молоком")
-        self.assertFalse(d.by_item)
+        self.assertTrue(d.by_item)
         self.assertEqual(d.claims, {})
         d.correct("item", ["2", "0"])
         self.assertFalse(d.can_assign)
@@ -90,18 +94,22 @@ class TestDraft(unittest.TestCase):
         receipt = Receipt([Item("Вода", 0), Item("Пицца", 128000, quantity=2, unit_price=64000)], 128000)
         d = Draft(1, "abc", receipt)
         self.assertTrue(d.can_assign)
-        d.click("person", 2, 1, NAMES)
-        d.click("mode", 0, 1, NAMES)
         group_text, layout = d.preview(NAMES)
         for text in (group_text, d.private_preview()[0]):
             self.assertIn("1. Вода · Бесплатно", text.splitlines())
-            self.assertIn("2. Пицца · 2 × 640,00 ₽ = 1 280,00 ₽", text)
             self.assertNotIn("⚠", text)
-        self.assertEqual([b.text for row in layout.inline_keyboard for b in row
-                          if b.callback_data.startswith("item:")], ["2"])
+        self.assertIn("2. Пицца · 2 × 640,00 ₽ = 1 280,00 ₽", d.private_preview()[0])
+        self.assertIn("2. Пицца (1/2) · 640,00 ₽", group_text)
+        self.assertIn("2. Пицца (2/2) · 640,00 ₽", group_text)
+        self.assertEqual([b.callback_data for row in layout.inline_keyboard for b in row
+                          if b.callback_data.startswith("item:")], ["item:0:1", "item:0:2"])
         with self.assertRaises(ValueError):
             d.click("item", 0, 2, NAMES)
         d.click("item", 1, 2, NAMES)
+        d.click("item", 2, 3, NAMES)
+        self.assertEqual(d.validated_shares(), {1: 0, 2: 64000, 3: 64000})
+        d.click("item", 2, 3, NAMES)
+        d.click("item", 2, 2, NAMES)
         self.assertEqual(d.shares(), {1: 0, 2: 128000})
         d.correct("item", ["1", "0"])
         self.assertEqual(d.items, receipt.items[1:])
@@ -142,6 +150,7 @@ class TestBot(unittest.IsolatedAsyncioTestCase):
 
     async def press(self, data, user):
         self.update.effective_user.id = user
+        self.update.effective_user.full_name = NAMES.get(user, f"Участник {user}")
         self.update.callback_query = AsyncMock(message=self.status, data=data)
         await self.bot.callback(self.update, self.ctx)
         return self.update.callback_query
@@ -164,6 +173,9 @@ class TestBot(unittest.IsolatedAsyncioTestCase):
         await self.press("save:1:0", 1)  # Stale version.
         self.assertEqual(self.db.debts(-10), [])
         await self.press("save:2:0", 1)
+        self.assertEqual(self.db.debts(-10), [])
+        await self.press("review:2:0", 1)
+        await self.press("save:3:0", 1)
         self.assertEqual(self.db.debts(-10), [(2, 1, 15000)])
         self.assertNotIn((-10, 7), self.bot.drafts)
 
@@ -182,6 +194,117 @@ class TestBot(unittest.IsolatedAsyncioTestCase):
         await self.press("cancel:0:0", 1)
         self.assertEqual(self.bot.drafts, {})
         self.assertEqual(self.db.version(-10), 0)
+
+    async def test_simultaneous_votes_withdrawal_and_owner_review(self):
+        self.msg.caption = "/check@Bot"
+        await self.bot.photo(self.update, self.ctx)
+        draft = self.bot.drafts[-10, 7]
+        original = self.status.edit_text.await_args.kwargs["reply_markup"]
+        first = callback(original, "item")
+        # All three participants have the original keyboard, including two new members.
+        await self.press(first, 4)
+        await self.press(first, 5)
+        self.assertEqual(draft.shares(), {1: 0, 4: 4525, 5: 4525})
+        await self.press(first, 5)
+        self.assertEqual(draft.shares(), {1: 0, 4: 9050})
+        await self.press("review:3:0", 1)
+        self.assertFalse(draft.reviewing)
+        await self.press("item:0:1", 1)
+        await self.press("review:4:0", 4)
+        self.assertFalse(draft.reviewing)
+        query = await self.press("review:4:0", 1)
+        self.assertIn("Участник 4 → Лена · 90,50", query.edit_message_text.await_args.args[0])
+        self.assertTrue(draft.reviewing)
+        await self.press(first, 5)
+        await self.press("item:1:0", 5)
+        await self.press("save:5:0", 4)
+        self.assertEqual(self.db.debts(-10), [])
+        await self.press("reopen:5:0", 1)
+        await self.press("save:5:0", 1)
+        await self.press(first, 5)
+        self.assertEqual(draft.shares(), {1: 12500, 4: 9050})
+        await self.press("item:2:0", 5)
+        await self.press("review:7:0", 1)
+        await self.press("save:8:0", 1)
+        await self.press("save:8:0", 1)
+        self.assertEqual(self.db.debts(-10), [(4, 1, 4525), (5, 1, 4525)])
+        self.assertEqual(self.db.version(-10), 1)
+
+    async def test_correcting_invalidates_old_votes_and_buttons(self):
+        self.msg.caption = "/check"
+        await self.bot.photo(self.update, self.ctx)
+        draft = self.bot.drafts[-10, 7]
+        await self.press("item:0:1", 2)
+        draft.correct("item", ["1", "100", "Другой", "чай"])
+        self.assertFalse(draft.by_item)
+        draft.correct("total", ["225"])
+        self.assertTrue(draft.by_item)
+        await self.press("item:0:0", 4)
+        await self.press("item:2:999", 4)
+        self.assertNotIn(4, self.db.members(-10))
+        self.assertEqual(draft.claims, {})
+        await self.press("item:2:0", 4)
+        self.assertEqual(draft.shares(), {1: 0, 4: 10000})
+
+    async def test_one_explicit_publication_from_private_draft(self):
+        self.bot.group_sharing = True
+        self.bot.allowed.add(1)
+        self.msg.chat.type = self.update.effective_chat.type = "private"
+        self.update.effective_chat.id = 1
+        self.ctx.bot.get_chat = AsyncMock(return_value=SimpleNamespace(title="Друзья"))
+        self.ctx.bot.send_message.return_value.message_id = 55
+        await self.bot.photo(self.update, self.ctx)
+        draft = self.bot.drafts[1, 7]
+        draft.correct("item", ["2", "125", "Какао"])
+        await self.press("share:1:10", 1)  # No destination was offered.
+        self.ctx.bot.send_message.assert_not_called()
+        menu = await self.press("groups:1:0", 1)
+        buttons = menu.edit_message_text.await_args.kwargs["reply_markup"].inline_keyboard
+        self.assertIn("Друзья", buttons[0][0].text)
+        self.assertEqual(buttons[1][0].url, "https://t.me/Bot?startgroup=split")
+        await self.press("share:2:42", 1)
+        self.ctx.bot.send_message.assert_not_called()
+        share = buttons[0][0].callback_data
+        await self.press(share, 1)
+        await self.press(share, 1)
+        self.ctx.bot.send_message.assert_awaited_once()
+        chat, text = self.ctx.bot.send_message.await_args.args
+        self.assertEqual(chat, -10)
+        self.assertIn("Какао", text)
+        self.assertNotIn("Кофе", text)
+        self.assertNotIn("/stats", text)
+        group = self.bot.drafts[-10, 55]
+        self.assertTrue(group.by_item)
+        self.assertEqual(group.token, draft.token)
+        self.assertEqual(self.db.members(1), {})
+        self.assertEqual(self.db.version(-10), 0)
+        self.bot.forget_chat(-10)
+        self.assertNotIn((-10, 55), self.bot.drafts)
+        self.assertIn((1, 7), self.bot.drafts)
+
+    async def test_disconnected_during_ocr_cannot_publish(self):
+        self.msg.caption = "/check"
+        def disconnected(data):
+            self.bot.forget_chat(-10)
+            return RECEIPT
+        self.bot.scanner.scan.side_effect = disconnected
+        await self.bot.photo(self.update, self.ctx)
+        self.status.edit_text.assert_not_awaited()
+        self.assertFalse(self.bot.drafts)
+
+    async def test_mismatch_and_disabled_group_sharing(self):
+        self.msg.caption = "/check"
+        self.bot.scanner.scan.return_value = Receipt([Item("Чай", 3000)], 9000)
+        await self.bot.photo(self.update, self.ctx)
+        draft = self.bot.drafts[-10, 7]
+        self.assertFalse(draft.by_item)
+        await self.press("item:0:0", 4)
+        self.assertNotIn(4, self.db.members(-10))
+        await self.press("participate:0:0", 4)
+        self.assertEqual(draft.shares(), {1: 4500, 4: 4500})
+        self.assertFalse(draft.claims)
+        await self.press("participate:0:0", 4)
+        self.assertEqual(draft.shares(), {1: 9000})
 
     async def test_private_ocr_only_feedback_and_edits(self):
         self.msg.chat.type = self.update.effective_chat.type = "private"
@@ -261,19 +384,21 @@ class TestBot(unittest.IsolatedAsyncioTestCase):
 
     async def test_expired_acknowledgment_and_edit_fallbacks(self):
         self.bot.drafts[-10, 7] = Draft(1, "id", RECEIPT)
-        query = self.update.callback_query = AsyncMock(message=self.status, data="person:0:2")
+        query = self.update.callback_query = AsyncMock(message=self.status, data="mode:0:0")
         query.answer.side_effect = TelegramError("expired")
         await self.bot.callback(self.update, self.ctx)
         query.edit_message_text.assert_awaited_once()
-        self.assertIn("107,75", query.edit_message_text.call_args.args[0])
+        self.assertIn("поровну", query.edit_message_text.call_args.args[0])
         query.edit_message_text.side_effect = TelegramError("uneditable")
         self.ctx.bot.send_message.return_value.message_id = 8
-        query.data = "mode:1:0"
+        query.data = "person:1:2"
         await self.bot.callback(self.update, self.ctx)
         self.assertNotIn((-10, 7), self.bot.drafts)
-        self.assertTrue(self.bot.drafts[-10, 8].by_item)
+        self.assertEqual(self.bot.drafts[-10, 8].shares(), {1: 10775, 2: 10775})
         query.message.message_id = 8
-        query.data = "save:2:0"
+        query.data = "review:2:0"
+        await self.bot.callback(self.update, self.ctx)
+        query.data = "save:3:0"
         await self.bot.callback(self.update, self.ctx)
         self.assertIn("Чек учтён", self.ctx.bot.send_message.call_args.args[1])
         self.assertEqual(self.db.debts(-10), [(2, 1, 10775)])
