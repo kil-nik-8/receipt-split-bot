@@ -43,6 +43,54 @@ class TestParser(unittest.TestCase):
         r = parse(["Подарок 8*0.000 шт. =0.00", "Морс 90.00*7 шт. =180.00", "ИТОГ 180.00"])
         self.assertEqual(r.items, [Item("Подарок", 0), Item("Морс", 18000)])
         self.assertTrue(r.matches)
+        self.assertEqual(r.items[1].issue, "7 × 90,00 ₽ = 630,00 ₽")
+
+    def test_quantity_checks_keep_the_printed_charge_and_round_kopecks(self):
+        r = parse(["Сок 1250.00*0.400 л =500.00", "Сыр 0.50 кг × 49,91", "=24,96 НДС 10%",
+                   "Яблоки 0,325 кг × 49.90", "=16.21", "Какао 2 × 90.00 =170.00",
+                   "Лимонад 500.00*0.400 л =210.00", "ИТОГ 921.17"])
+        self.assertEqual([x.amount for x in r.items], [50000, 2496, 1621, 17000, 21000])
+        self.assertEqual([x.issue for x in r.items], [None, None, "0,325 × 49,90 ₽ = 16,22 ₽",
+                                                      "2 × 90,00 ₽ = 180,00 ₽",
+                                                      "0,400 × 500,00 ₽ = 200,00 ₽"])
+        self.assertTrue(all(x.quantity is None for x in r.items))
+        self.assertTrue(r.matches)
+
+    def test_damaged_subtotals_are_review_hints_not_charges(self):
+        r = parse(["Лимонад 480.00*3 144000", "Компот 360.00*3 10800",
+                   "Чай 480.00*3 =144000", "Морс 3 x 360.00 =10800", "Вода 10.00",
+                   "ИТОГ 5050.00", "Коктейль 100.00*3 30000"])
+        self.assertEqual(r.items, [Item("Вода", 1000)])
+        self.assertEqual(r.skipped, ("Лимонад", "Компот", "Чай", "Морс"))
+        self.assertFalse(r.matches)
+
+    def test_quantity_with_decimal_places_never_becomes_a_charge(self):
+        r = parse(["Огурцы 120.00*0.50 кг =60", "Сок 115.00*2.00 шт. =230",
+                   "Сыр 120.00*0.50 кг =6000", "Слива 120.00*0.50 кг =60.00"])
+        self.assertEqual([x.amount for x in r.items], [6000, 23000, 6000])
+        self.assertEqual(r.skipped, ("Сыр",))
+
+    def test_review_hints_exclude_payment_metadata_and_free_lines(self):
+        r = parse(["ИНН 410.00*3 123000", "Карта 410.00*3 123000",
+                   "Лимонад 123456 410.00*3 123000", "mail@example.com 410.00*3 123000",
+                   "Соус 0.00*1 000", "НДС 5% =7.55"])
+        self.assertEqual(r.items, [])
+        self.assertEqual(r.skipped, ())
+
+    def test_short_charges_require_confirmation_by_multiplication(self):
+        r = parse(["Вода 90.00*2 =180", "Огурцы 38.90x0.530=20 62", "Кофе 100.00*1 =100.1",
+                   "Сок 100.00*1 =10000"])
+        self.assertEqual(r.items, [Item("Вода", 18000, 2, 9000), Item("Огурцы", 2062), Item("Кофе", 10000)])
+        self.assertIn("цена за единицу", r.items[-1].issue)
+        self.assertEqual(r.skipped, ("Сок",))
+
+    def test_tax_fragments_cannot_become_dish_names(self):
+        r = parse(["Овощной суп н облагается 320.00*1 =320.00", "НДется 0.00*1 шт. =0.00",
+                   "НД не облагается соус 0.00*1 шт. =0.00", "облается 640.00*1 шт. =640.00",
+                   "Равиоли", "НДС не облагается 560.00*2 шт. =1120.00", "ИТОГ 2080.00"])
+        self.assertEqual(r.items, [Item("Овощной суп", 32000), Item("соус", 0),
+                                   Item("Без названия", 64000), Item("Равиоли", 112000, 2, 56000)])
+        self.assertTrue(r.matches)
 
     def test_numeric_suffix_in_free_item_name(self):
         self.assertEqual(parse(["Набор 12 0.00*2 шт. =0.00"]).items, [Item("Набор 12", 0, 2, 0)])

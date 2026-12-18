@@ -24,6 +24,60 @@ def mentions(call):
 
 
 class TestDraft(unittest.TestCase):
+    def test_receipt_hints_follow_rows_across_pages_and_corrections(self):
+        items = [Item("Вода", 1000)] * 8 + [
+            Item("Морс", 17000, issue="2 × 90,00 ₽ = 180,00 ₽"), Item("Без названия", 2000)]
+        receipt = Receipt(items, 25000, skipped=("Чай",))
+        for private in (True, False):
+            with self.subTest(private=private):
+                draft = Draft(1, "id", receipt, private=private)
+
+                def text():
+                    return draft.private_preview()[0] if private else draft.preview(NAMES)[0]
+
+                self.assertIn("больше итога (текст) на 20,00 ₽", text())
+                self.assertIn("скидки", text())
+                self.assertNotIn("пропуски", text())
+                self.assertIn("Проверьте позиции №9, №10", text())
+                draft.click("page", 1, 1, NAMES)
+                self.assertIn("9. Морс · 170,00 ₽ ⚠ 2 × 90,00 ₽ = 180,00 ₽", text())
+                self.assertIn("10. Без названия · 20,00 ₽", text())
+                draft.correct("item", ["9", "150"])
+                self.assertTrue(draft.can_assign)
+                self.assertNotIn("больше итога", text())
+                self.assertIn("Проверьте позиции №10", text())
+                draft.correct("item", ["10", "20", "Хлеб"])
+                self.assertNotIn("⚠", text())
+
+    def test_equal_totals_do_not_hide_an_arithmetic_warning_or_change_the_price(self):
+        item = Item("Вода", 12000, issue="2 × 55,00 ₽ = 110,00 ₽")
+        draft = Draft(1, "id", Receipt([item], 12000))
+        self.assertIn("120,00 ₽ ⚠ 2 × 55,00 ₽ = 110,00 ₽", draft.preview(NAMES)[0])
+        draft.click("item", 0, 2, NAMES)
+        self.assertEqual(draft.validated_shares(), {1: 0, 2: 12000})
+
+    def test_expanded_dish_warns_once_and_keeps_original_row_number(self):
+        item = Item("Напиток", 60000, 3, 20000, issue="Сверьте название")
+        draft = Draft(1, "id", Receipt([Item("Чай", 80000, 4, 20000), item], 140000))
+        text, _ = draft.preview(NAMES)
+        self.assertIn("2. Напиток (1/3) · 200,00 ₽ ⚠ Сверьте название", text)
+        self.assertEqual(text.count("Сверьте название"), 1)
+        self.assertIn("Проверьте позиции №2", text)
+        draft.correct("item", ["2", "600", "Какао"])
+        text, _ = draft.preview(NAMES)
+        self.assertNotIn("⚠", text)
+        self.assertIn("2. Какао (3/3)", text)
+
+    def test_many_suspect_rows_and_skip_hints_stay_within_message_limit(self):
+        rows = [Item("🍜" * 100, 10000, issue="2 × 55,00 ₽ = 110,00 ₽")] * 40
+        receipt = Receipt(rows, 402000, skipped=("А" * 100,) * 30)
+        for private in (False, True):
+            draft = Draft(1, "id", receipt, private=private)
+            text = draft.private_preview()[0] if private else draft.preview(NAMES)[0]
+            self.assertIn("ещё 27", text)
+            self.assertIn("ещё 34", text)
+            self.assertLessEqual(len(text.encode("utf-16-le")) // 2, 4096)
+
     def test_ambiguous_prices_are_rejected_before_changing_a_draft(self):
         draft = Draft(1, "abc", RECEIPT)
         for args in (["+", "1", "000", "Рис"], ["2", "10", "123,50", "Чай"]):

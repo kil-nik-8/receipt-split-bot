@@ -7,13 +7,12 @@ import sys
 
 from .ocr import Scanner
 from .types import Receipt, money
-from .parser import parse
 
 
 def preview(label: str, receipt: Receipt) -> str:
     lines = [label]
     for i, item in enumerate(receipt.items, 1):
-        lines.append(f"{i:>2}. {item.name}  ·  {item.display_price()}")
+        lines.append(f"{i:>2}. {item.name}  ·  {item.display_price()}" + (f" ⚠ {item.issue}" if item.issue else ""))
     if not receipt.items:
         lines.append("Позиции не найдены.")
     lines.append(f"Сумма позиций  {money(receipt.subtotal)}")
@@ -36,8 +35,7 @@ def main():
     errors = 0
     for path in args.photos:
         try:
-            lines, qr, key = scanner.read(path.read_bytes())
-            receipt = parse(lines, qr, key)
+            receipt, lines = scanner.analyze(path.read_bytes())
             if not args.json:
                 print(preview(path.name, receipt))
                 if args.lines:
@@ -46,6 +44,7 @@ def main():
             result = {
                 "file": path.name,
                 "items": [asdict(item) for item in receipt.items],
+                "skipped": receipt.skipped,
                 "subtotal": receipt.subtotal,
                 "ocr_total": receipt.total,
                 "qr_total": receipt.qr_total,

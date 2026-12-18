@@ -177,6 +177,33 @@ class GroupFlowTest(IsolatedAsyncioTestCase):
         self.assertEqual(api.requests, [])
         scanner.scan.assert_not_called()
 
+    async def test_only_owner_can_correct_a_short_receipt_before_item_voting(self):
+        api, db, scanner, message, _ = await self.connected_group()
+        scanner.scan.return_value = Receipt([Item("Блюда", 1200000)], 1440000, 1440000,
+                                            skipped=("Пирог", "Салат"))
+        await message(caption="/check", photo=[dict(FILE, width=80, height=80)])
+        await asyncio.wait_for(api.edited.wait(), 2)
+        draft = api.last
+        self.assertIn("меньше итога (QR) на 2 400,00 ₽", draft["text"])
+        self.assertIn("Возможные пропуски — «Пирог», «Салат»", draft["text"])
+        self.assertIn("/item +", draft["text"])
+        self.assertIn("/total", draft["text"])
+        self.assertFalse(any(b["callback_data"].startswith("item:")
+                             for row in draft["reply_markup"]["inline_keyboard"] for b in row))
+        await message(sender=FRIEND, text="/total 12000", reply_to_message=draft)
+        self.assertIn("свой открытый черновик", api.last["text"])
+        await message(text="/item + 1300 Пирог", reply_to_message=draft)
+        self.assertIn("меньше итога (QR) на 1 100,00 ₽", api.last["text"])
+        self.assertNotIn("«Пирог»", api.last["text"])
+        self.assertIn("Возможные пропуски — «Салат»", api.last["text"])
+        await message(text="/item + 1100 Салат", reply_to_message=api.last)
+        self.assertIn("Кто что заказал?", api.last["text"])
+        self.assertNotIn("⚠", api.last["text"])
+        self.assertNotIn("пропуски", api.last["text"])
+        self.assertEqual(sum(b["callback_data"].startswith("item:")
+                             for row in api.last["reply_markup"]["inline_keyboard"] for b in row), 3)
+        self.assertEqual(db.version(CHAT["id"]), 0)
+
     async def test_group_photo_votes_review_and_confirmation(self):
         api, db, scanner, message, press = await self.connected_group()
         scanner.scan.return_value = Receipt([Item("Чай", 12501), Item("Сырники", 21000)], 33501)

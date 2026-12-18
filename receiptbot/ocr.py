@@ -1,9 +1,12 @@
 """Local PaddleOCR inference via RapidOCR + ONNX Runtime. No remote OCR."""
 from copy import copy
+from dataclasses import replace
 from hashlib import sha256
 from io import BytesIO
+from itertools import chain
 from statistics import median
 from urllib.parse import parse_qs
+import logging
 import os
 import re
 
@@ -12,8 +15,51 @@ import zxingcpp
 import numpy as np
 from PIL import Image, ImageOps
 
+from .columns import reread
 from .models import weights
+from .parser import parse
+from .qr import retry_codes
 from .types import Receipt
+
+TEXT_STRETCH = 1.35
+
+
+def straighten_paper(image):
+    """Crop only an isolated, fully visible receipt. Keep ambiguous scenes intact."""
+    h, w = image.shape[:2]
+    scale = min(1., 800 / max(h, w))
+    small = cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    white = cv2.inRange(cv2.cvtColor(small, cv2.COLOR_BGR2HSV), (0, 0, 125), (180, 65, 255))
+    mask = cv2.morphologyEx(white, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    large = [c for c in contours if cv2.contourArea(c) > .09 * mask.size]
+    if len(large) != 1:
+        return image
+    c = large[0]
+    x, y, cw, ch = cv2.boundingRect(c)
+    if min(x, y, mask.shape[1] - x - cw, mask.shape[0] - y - ch) < 3:
+        return image
+    corners = cv2.approxPolyDP(c, cv2.arcLength(c, True) * .015, True)
+    if len(corners) != 4 or not cv2.isContourConvex(corners):
+        return image
+    area = cv2.contourArea(c)
+    if not .14 < area / mask.size < .85 or abs(cv2.contourArea(corners) - area) > .06 * area:
+        return image
+    points = corners.reshape(4, 2).astype(np.float32) / scale
+    top, bottom = np.split(points[points[:, 1].argsort()], 2)
+    tl, tr = top[top[:, 0].argsort()]
+    bl, br = bottom[bottom[:, 0].argsort()]
+    widths = np.linalg.norm([tr - tl, br - bl], axis=1)
+    heights = np.linalg.norm([bl - tl, br - tr], axis=1)
+    width, height = round(max(widths)), round(max(heights))
+    if (width < 90 or not 1.2 * width <= height <= min(6 * width, 2400)
+            or min(widths) < width * .65 or min(heights) < height * .65):
+        return image
+    # Keep a narrow margin so thermal print flush with an edge is not clipped.
+    dest = np.float32([[0, 0], [width, 0], [width, height], [0, height]]) + 8
+    matrix = cv2.getPerspectiveTransform(np.float32([tl, tr, br, bl]), dest)
+    return cv2.warpPerspective(image, matrix, (width + 16, height + 16),
+                               flags=cv2.INTER_CUBIC, borderValue=(255,) * 3)
 
 
 def fiscal_code(text: str) -> tuple[int | None, str | None]:
@@ -155,7 +201,7 @@ class Scanner:
                   and sum(x != y for x, y in zip(old, a)) == 1):
                 texts[i] = a
 
-    def read(self, data: bytes) -> tuple[list[str], int | None, str | None]:
+    def _read(self, data: bytes):
         if len(data) > 15_000_000:
             raise ValueError("Размер фото превышает 15 МБ")
         with Image.open(BytesIO(data), formats=["JPEG", "PNG", "WEBP"]) as img:
@@ -166,7 +212,9 @@ class Scanner:
             bgr = cv2.cvtColor(np.array(img.convert("RGB")), cv2.COLOR_RGB2BGR)
         qr, key = None, None
         gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-        for barcode in zxingcpp.read_barcodes(gray, formats=zxingcpp.BarcodeFormat.QRCode):
+        codes = zxingcpp.read_barcodes(gray, formats=zxingcpp.BarcodeFormat.QRCode, return_errors=True)
+        valid = (code for code in codes if getattr(code, "valid", True))
+        for barcode in chain(valid, retry_codes(gray, codes)):
             qr, key = fiscal_code(barcode.text)
             if key:
                 # The corners of the fiscal code indicate how the paper is rotated.
@@ -178,21 +226,45 @@ class Scanner:
                     m[:, 2] += [(nw - w) / 2, (nh - h) / 2]
                     bgr = cv2.warpAffine(bgr, m, (int(nw), int(nh)), borderValue=(255,)*3)
                 break
+        del img, gray, codes
+        bgr = straighten_paper(bgr)
         # Compensate for condensed type on thermal paper before detection.
-        wide = cv2.resize(bgr, None, fx=1.35, fy=1, interpolation=cv2.INTER_CUBIC)
-        # Release preprocessing buffers before ONNX allocates its activation tensors.
-        del img, bgr, gray
+        wide = cv2.resize(bgr, None, fx=TEXT_STRETCH, fy=1, interpolation=cv2.INTER_CUBIC)
         result = self.engine(wide)
         if not result.txts:
-            return [], qr, key
+            return [], qr, key, set()
         indices = receipt_indices(result.boxes, result.txts, wide.shape[1])
         boxes = [result.boxes[i] for i in indices]
         texts = [result.txts[i] for i in indices]
         rows = row_indices(boxes)
-        if result.scores is not None:
-            self._refine(wide, boxes, texts, [result.scores[i] for i in indices], rows)
-        return [" ".join(texts[i] for i in row) for row in rows], qr, key
+        scores = [result.scores[i] for i in indices] if result.scores is not None else []
+        if scores:
+            self._refine(wide, boxes, texts, scores, rows)
+        lines = [" ".join(texts[i] for i in row) for row in rows]
+        uncertain = set()
+        if scores:
+            # Use original pixels for small print, not an already interpolated crop.
+            original = np.array(boxes, dtype=np.float32)
+            original[:, :, 0] /= TEXT_STRETCH
+            del wide, result
+            try:
+                lines, uncertain = reread(bgr, original, texts, scores, rows, lines, self.engine.text_rec, qr)
+            except Exception as exc:
+                # Optional inference must not discard the first pass or log receipt data.
+                logging.warning("Column retry failed (%s)", type(exc).__name__)
+        return lines, qr, key, uncertain
+
+    def read(self, data: bytes) -> tuple[list[str], int | None, str | None]:
+        return self._read(data)[:3]
+
+    def analyze(self, data: bytes) -> tuple[Receipt, list[str]]:
+        lines, qr, key, uncertain = self._read(data)
+        receipt = parse(lines, qr, key)
+        if uncertain:
+            items = [replace(item, issue="Сверьте название")
+                     if not item.issue and item.name in uncertain else item for item in receipt.items]
+            receipt = replace(receipt, items=items)
+        return receipt, lines
 
     def scan(self, data: bytes) -> Receipt:
-        from .parser import parse
-        return parse(*self.read(data))
+        return self.analyze(data)[0]

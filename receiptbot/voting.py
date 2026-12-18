@@ -11,6 +11,19 @@ from .types import Item, money
 PAGE = 8
 RESULT_PAGE = 20
 MAX_PORTIONS = 20
+EDIT_EXAMPLES = """/total 1200,50 — заменить итог
+/item 2 300 Чай — исправить строку
+/item 2 0 — удалить строку
+/item + 200 Сок — добавить позицию"""
+
+
+def item_line(row, item, width=55):
+    name = " ".join(item.name.split())[:width]
+    return f"{row}. {name} · {item.display_price()}" + issue_note(item)
+
+
+def issue_note(item):
+    return f" ⚠ {item.issue[:40]}" if item.issue else ""
 
 
 def button(label: str, data: str):
@@ -22,6 +35,7 @@ class Portion:
     label: str
     amount: int
     quantity: int | None = None
+    issue: str | None = None
 
     def button_text(self, voters):
         name = self.label if len(self.label) <= 25 else self.label[:15] + "…" + self.label[-8:]
@@ -38,9 +52,10 @@ def portions(items: list[Item]) -> list[Portion]:
         if (qty and 1 < qty <= MAX_PORTIONS and unit and unit > 0
                 and unit * qty == item.amount):
             for part in range(1, qty + 1):
-                result.append(Portion(f"{row}. {name} ({part}/{qty})", unit))
+                result.append(Portion(f"{row}. {name} ({part}/{qty})", unit,
+                                      issue=item.issue if part == 1 else None))
         else:
-            result.append(Portion(f"{row}. {name}", item.amount, qty))
+            result.append(Portion(f"{row}. {name}", item.amount, qty, item.issue))
     return result
 
 
@@ -139,21 +154,26 @@ def preview(draft, names):
             if option.quantity:
                 label += f" · {option.quantity} шт."
             if not option.amount:
-                lines.append(f"{label} · Бесплатно")
+                lines.append(f"{label} · Бесплатно" + issue_note(option))
                 continue
             users = draft.claims.get(i, set())
             voters = names_line(users, names) if users else "не выбрано"
-            lines.append(compose(f"{label} · {money(option.amount)} — ", voters))
+            lines.append(compose(f"{label} · {money(option.amount)}{issue_note(option)} — ", voters))
             keyboard.append([key(option.button_text(len(users)), "item", i)])
     elif not draft.expense_name:
         count = len(draft.items)
         for i, item in enumerate(draft.items[start:start + PAGE], start + 1):
-            lines.append(f"{i}. {' '.join(item.name.split())[:55]} · {item.display_price()}")
+            lines.append(item_line(i, item))
         if not count:
             lines.append("Позиции не найдены.")
         lines.append(f"Сумма позиций {money(draft.subtotal)}")
-        if not draft.can_assign:
-            lines.append("⚠ Проверь итог и строки. Голосование откроется, когда суммы совпадут.")
+    if not draft.expense_name:
+        lines.extend(draft.receipt_checks())
+    if not draft.by_item and not draft.expense_name and draft.total:
+        if any(item.amount < 0 for item in draft.items):
+            lines.append("Голосование по блюдам недоступно при отрицательных суммах.")
+        elif not draft.can_assign:
+            lines.append("Голосование по блюдам откроется, когда суммы совпадут.")
         lines.append("Нажмите «Участвую / выйти», чтобы изменить свой выбор. Плательщик может менять состав.")
     if count > PAGE:
         lines.append(f"Страница {draft.page + 1} из {(count + PAGE - 1) // PAGE}")
@@ -171,7 +191,7 @@ def preview(draft, names):
         totals = compose(*(compose(mention(u, names), " ", money(shares[u])) for u in sorted(shares)),
                          sep=" · ")
         lines.append("\nПо участникам")
-        lines.append(totals if len(totals) <= 950 and len(shares) <= 40 else
+        lines.append(totals if len(totals.encode("utf-16-le")) <= 2 * 950 and len(shares) <= 40 else
                      f"Участвуют {len(shares)} чел. Полный список в итогах.")
     if draft.expense_name and not draft.has_transfer(shares):
         lines.append("\nВыбери, кто вернёт деньги плательщику.")
@@ -181,6 +201,9 @@ def preview(draft, names):
         keyboard.append([key("Делить поровну" if draft.by_item else "По позициям", "mode")])
     if draft.expense_name:
         lines.append("\nЧтобы изменить сумму, ответь /total и укажи новую сумму. Выбор сбросится.")
+    elif not draft.can_assign:
+        lines += ["\nПлательщик может исправить чек ответом на это сообщение. Правки сбросят голоса.",
+                  "Примеры команд", EDIT_EXAMPLES]
     else:
         lines.append("\nПлательщик может исправить чек ответом /item или /total. Правки сбросят голоса.")
     keyboard.append([key("Обновить", "refresh"), cancel])

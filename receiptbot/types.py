@@ -1,5 +1,5 @@
 """Prices are signed integer kopecks, never floats."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass(frozen=True)
@@ -8,6 +8,7 @@ class Item:
     amount: int
     quantity: int | None = None
     unit_price: int | None = None
+    issue: str | None = field(default=None, compare=False)
 
     def display_price(self) -> str:
         if self.amount == 0:
@@ -23,6 +24,7 @@ class Receipt:
     total: int | None
     qr_total: int | None = None
     receipt_id: str | None = None
+    skipped: tuple[str, ...] = ()
 
     @property
     def subtotal(self) -> int:

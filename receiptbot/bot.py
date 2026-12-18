@@ -20,7 +20,7 @@ from .amounts import parse_amount, parse_expense
 from .ledger import Ledger, split
 from .mentions import compose, mention, send_text
 from .types import Item, Receipt, money
-from .voting import PAGE, RESULT_PAGE, button, portions, preview, summary, tally
+from .voting import EDIT_EXAMPLES, PAGE, RESULT_PAGE, button, item_line, portions, preview, summary, tally
 
 ROSTER_NOTICE = ("Для списка участников я запоминаю только имя и Telegram ID автора, "
                  "когда получаю обычное сообщение в группе. Переписку не сохраняю.")
@@ -38,11 +38,7 @@ HELP = """Как разделить расходы в группе
 /id — номер чата
 
 """ + ROSTER_NOTICE + " В открытом расчёте нажмите «Обновить», чтобы увидеть новые имена."
-EDIT = """Исправления отправляй ответом на черновик.
-/total 1200,50 — заменить итог
-/item 2 300 Чай — исправить строку
-/item 2 0 — удалить строку
-/item + 200 Сок — добавить позицию"""
+EDIT = "Исправления отправляй ответом на черновик. Примеры команд\n" + EDIT_EXAMPLES
 PRIVATE_HELP = """Пришли фото одного чека или файл JPEG/PNG. Я покажу позиции, цены и расхождение с итогом.
 В личном чате можно проверить распознавание без записи долгов. Кнопками оцени исходный результат.
 /stats — твои оценки распознавания
@@ -78,6 +74,7 @@ class Draft:
 
     def __post_init__(self):
         self.items = list(self.receipt.items)
+        self.skipped = list(self.receipt.skipped)
         self.total = self.receipt.effective_total
         if self.total is not None and self.total <= 0:
             self.total = None
@@ -162,11 +159,20 @@ class Draft:
                     self.items.pop(i)
             else:
                 raise ValueError(EDIT)
+            # Keep the remaining suggestions only if we can identify the added row.
+            if self.skipped:
+                match = next((s for s in self.skipped if s.casefold() == name.casefold()), None)
+                if index == "+" and match:
+                    self.skipped.remove(match)
+                else:
+                    self.skipped.clear()
             row = len(self.items) - 1 if index == "+" else min(int(index) - 1, len(self.items) - 1)
             self.page = max(0, row) // PAGE if self.private else 0
         else:
             raise ValueError(EDIT)
         self.options = portions(self.items)
+        if self.can_assign:
+            self.skipped.clear()
         self.claims.clear()
         self.destinations.clear()
         self.people = {self.owner}
@@ -210,6 +216,42 @@ class Draft:
             raise ValueError("Кнопка устарела.")
         self.revision += 1
 
+    def gap_hint(self, delta):
+        if delta > 0:
+            return "Проверьте скидки и повторяющиеся строки."
+        if not self.skipped:
+            return "Сверьте количество и проверьте, все ли позиции на месте."
+        labels = [f"«{name[:36]}»" for name in self.skipped[:3]]
+        if len(self.skipped) > 3:
+            labels.append(f"ещё {len(self.skipped) - 3}")
+        return "Возможные пропуски — " + ", ".join(labels) + "."
+
+    def receipt_checks(self):
+        """Refer to the original row numbers, even when a quantity expands into portions."""
+        lines = []
+        if self.total:
+            source = "QR" if self.receipt.qr_total else "текст"
+            if self.total != self.receipt.effective_total:
+                source = "вручную"
+                if self.private:
+                    lines.append(f"Исправленный итог · {money(self.total)}")
+            delta = self.subtotal - self.total
+            if delta:
+                direction = "больше" if delta > 0 else "меньше"
+                lines.append(f"⚠ Сумма позиций {direction} итога ({source}) на {money(abs(delta))}.")
+                lines.append(self.gap_hint(delta))
+            elif self.private:
+                lines.append(f"Сумма позиций совпадает с итогом ({source}).")
+        else:
+            lines.append("⚠ Итог не найден. Укажите его командой /total в ответ на это сообщение.")
+
+        suspect = [f"№{i}" for i, item in enumerate(self.items, 1)
+                   if item.issue or item.name == "Без названия" or item.amount < 0]
+        if suspect:
+            more = f" и ещё {len(suspect) - 6}" if len(suspect) > 6 else ""
+            lines.append("⚠ Проверьте позиции " + ", ".join(suspect[:6]) + more + ".")
+        return lines
+
     def private_preview(self):
         start = self.page * PAGE
         n = len(self.items)
@@ -217,7 +259,7 @@ class Draft:
         if n > PAGE:
             lines.append(f"Строки {start + 1}–{min(start + PAGE, n)} из {n}")
         for i, item in enumerate(self.items[start:start + PAGE], start + 1):
-            lines.append(f"{i}. {' '.join(item.name.split())[:180]} · {item.display_price()}")
+            lines.append(item_line(i, item, width=100))
         if not n:
             lines.append("Позиции не найдены. Попробуй прислать более чёткое фото.")
         lines.extend(["", f"Сумма позиций {money(self.subtotal)}"])
@@ -226,19 +268,7 @@ class Draft:
             lines.append(f"{label} · {money(amount) if amount is not None else 'не найден'}")
         if self.receipt.total and self.receipt.qr_total and self.receipt.total != self.receipt.qr_total:
             lines.append("⚠ Итоги по тексту и QR различаются.")
-        if self.total:
-            source = "QR" if self.receipt.qr_total else "текст"
-            if self.total != self.receipt.effective_total:
-                source = "вручную"
-                lines.append(f"Исправленный итог · {money(self.total)}")
-            delta = self.subtotal - self.total
-            if delta:
-                direction = "больше" if delta > 0 else "меньше"
-                lines.append(f"⚠ Сумма позиций {direction} итога ({source}) на {money(abs(delta))}.")
-            elif n:
-                lines.append(f"Сумма позиций совпадает с итогом ({source}).")
-        else:
-            lines.append("Укажи итог командой /total в ответ на это сообщение.")
+        lines.extend(self.receipt_checks())
         if not self.shared_to:
             lines += ["", EDIT]
         keyboard, nav = [], []
