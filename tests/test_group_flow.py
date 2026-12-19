@@ -42,16 +42,21 @@ class OfflineTelegram(BaseRequest):
         self.requests.append(endpoint)
         if endpoint == "receipt.jpg":
             return 200, b"photo"
-        if endpoint == "deleteMessages":
+        if endpoint == "getChatMember":
+            assert request_data.parameters["user_id"] == BOT["id"]
+            result = dict(status="member", user=BOT)
+        elif endpoint in ("deleteMessage", "deleteMessages"):
             p = request_data.parameters
             assert p["chat_id"] == CHAT["id"]
-            self.deleted.extend(p["message_ids"])
+            self.deleted.extend(p["message_ids"] if endpoint == "deleteMessages" else [p["message_id"]])
             result = True
         elif endpoint in ("sendMessage", "editMessageText"):
             p = request_data.parameters
             assert p["chat_id"] == CHAT["id"]
             self.last = {"message_id": p.get("message_id") or next(self.ids), "date": 1,
                          "chat": CHAT, "from": BOT, "text": p["text"]}
+            if p.get("message_thread_id"):
+                self.last.update(is_topic_message=True, message_thread_id=p["message_thread_id"])
             if p.get("entities"):
                 assert not p.get("parse_mode")
                 self.last["entities"] = p["entities"]
@@ -134,7 +139,8 @@ class GroupFlowTest(IsolatedAsyncioTestCase):
         help_id = api.last["message_id"]
         self.assertEqual(api.deleted, [])
         await message(text="/BALANCE", sender=FRIEND)
-        self.assertEqual(api.requests[-2:], ["sendMessage", "deleteMessages"])
+        requests = [r for r in api.requests if r != "getChatMember"]
+        self.assertEqual(requests[-2:], ["sendMessage", "deleteMessages"])
         self.assertEqual(api.deleted, [balance])
         latest = api.last["message_id"]
         await message(text="/help@split_test_bot")
@@ -144,18 +150,40 @@ class GroupFlowTest(IsolatedAsyncioTestCase):
         self.assertFalse(any("#деньги" in m["text"] for m in api.replies))
         self.assertEqual(db.version(CHAT["id"]), 0)
 
-    async def test_money_messages_are_tagged_and_survive_other_commands(self):
+    async def test_expense_hints_are_replaced_per_person_and_topic_without_admin_rights(self):
+        api, db, _, message, _ = await self.connected_group()
+        topic = dict(is_topic_message=True, message_thread_id=42)
+        await message(text="/expense", **topic)
+        first = api.last["message_id"]
+        self.assertNotIn("#деньги", api.last["text"])
+        await message(text="/expense", sender=FRIEND, **topic)
+        await message(text="/expense", is_topic_message=True, message_thread_id=43)
+        self.assertEqual(api.deleted, [])
+        await message(text="/expense@split_test_bot", **topic)
+        second = api.last["message_id"]
+        self.assertNotEqual(first, second)
+        self.assertEqual(api.deleted, [first])
+        await message(text="/expense 250 🚕 Такси", **topic)
+        self.assertEqual(api.deleted, [first, second])
+        self.assertEqual(api.last["text"].count("#деньги"), 1)
+        self.assertEqual(db.version(CHAT["id"]), 0)
+
+    async def test_cancelled_expense_is_temporary_but_active_draft_survives(self):
         api, _, _, message, press = await self.connected_group()
-        await message(text="/check")
-        await message(text="/check@split_test_bot")
-        await message(text="/expense")
-        await message(text="/expense 250 🚕 Такси")
+        await message(text="/expense 250 Такси")
+        cancelled = api.last["message_id"]
         await press(OWNER, "cancel")
+        self.assertNotIn("#деньги", api.last["text"])
+        await message(text="/expense 125 Кофе")
+        self.assertEqual(api.deleted, [cancelled])
+        await message(text="/expense 700 Обед")
+        self.assertEqual(api.deleted, [cancelled])
+
+    async def test_money_messages_are_tagged_and_survive_other_commands(self):
+        api, _, _, message, _ = await self.connected_group()
         await message(text="/expense 125 Кофе")
         draft = api.last
-        for reply in api.replies[1:]:
-            self.assertEqual(reply["text"].count("#деньги"), 1)
-        self.assertEqual(api.deleted, [])
+        self.assertEqual(draft["text"].count("#деньги"), 1)
         await message(text="/total 350")
         error = api.last["message_id"]
         self.assertNotIn("#деньги", api.last["text"])
@@ -287,13 +315,42 @@ class GroupFlowTest(IsolatedAsyncioTestCase):
                              for row in api.last["reply_markup"]["inline_keyboard"] for b in row), 3)
         self.assertEqual(db.version(CHAT["id"]), 0)
 
+    async def test_failed_scan_and_receipt_without_transfers_are_temporary(self):
+        api, db, scanner, message, press = await self.connected_group()
+        scanner.scan.side_effect = [ValueError("invalid image"), Receipt([Item("Чай", 12500)], 12500)]
+        await message(caption="/check", photo=[dict(FILE, width=80, height=80)])
+        await asyncio.wait_for(api.edited.wait(), 2)
+        failed = api.last["message_id"]
+        self.assertNotIn("#деньги", api.last["text"])
+        api.edited.clear()
+        await message(caption="/check", photo=[dict(FILE, width=80, height=80)])
+        await asyncio.wait_for(api.edited.wait(), 2)
+        self.assertEqual(api.deleted, [failed])
+        draft = api.last["message_id"]
+        await press(OWNER, "item")
+        await press(OWNER, "review")
+        await press(OWNER, "save")
+        self.assertNotIn("#деньги", api.last["text"])
+        self.assertEqual(db.version(CHAT["id"]), 0)
+        await message(text="/check")
+        self.assertEqual(api.deleted, [failed, draft])
+
     async def test_group_photo_votes_review_and_confirmation(self):
         api, db, scanner, message, press = await self.connected_group()
         scanner.scan.return_value = Receipt([Item("Чай", 12501), Item("Сырники", 21000)], 33501)
+        await message(text="/check")
+        first = api.last["message_id"]
+        await message(sender=FRIEND, text="/check")
+        self.assertEqual(api.deleted, [])
         await message(text="/check@split_test_bot")
+        prompt = api.last["message_id"]
+        self.assertEqual(api.deleted, [first])
         self.assertIn("фото", api.last["text"])
+        self.assertNotIn("#деньги", api.last["text"])
         await message(reply_to_message=api.last, photo=[dict(FILE, width=80, height=80)])
         await asyncio.wait_for(api.edited.wait(), 2)  # OCR handler runs in the background.
+        self.assertEqual(api.deleted, [first, prompt])
+        preview = len(api.replies) - 1
         scanner.scan.assert_called_once_with(b"photo")
         self.assert_mentions(api, OWNER)
         await press(OWNER, "item", 0)
@@ -309,8 +366,9 @@ class GroupFlowTest(IsolatedAsyncioTestCase):
         await press(OWNER, "save")
         self.assert_mentions(api, OWNER, FRIEND)
         self.assertEqual(db.debts(CHAT["id"]), [(FRIEND["id"], OWNER["id"], 27250)])
-        self.assertTrue(all(m["text"].endswith("#деньги") for m in api.replies[1:]))
-        self.assertEqual(api.deleted, [])
+        self.assertTrue(all(m["text"].endswith("#деньги") for m in api.replies[preview:]))
+        await message(text="/check")
+        self.assertEqual(api.deleted, [first, prompt])
         await message(text="/balance@split_test_bot")
         self.assertIn("Лёша → Маша", api.last["text"])
         self.assert_mentions(api, OWNER, FRIEND)
@@ -339,6 +397,8 @@ class GroupFlowTest(IsolatedAsyncioTestCase):
         self.assertIn("Такси до дома", api.last["text"])
         self.assertEqual(db.debts(chat), [(FRIEND["id"], OWNER["id"], 60025)])
         self.assertTrue(all(m["text"].endswith("#деньги") for m in api.replies[1:]))
+        await message(text="/expense 200 Кофе")
+        self.assertEqual(api.deleted, [])
         await message(text="/balance@split_test_bot")
         balance = api.last["message_id"]
         self.assert_mentions(api, OWNER, FRIEND)

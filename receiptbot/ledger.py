@@ -2,6 +2,7 @@
 
 import sqlite3
 from pathlib import Path
+from time import time
 
 
 def split(amount: int, people: set[int] | frozenset[int]) -> dict[int, int]:
@@ -40,7 +41,42 @@ class Ledger:
                 created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 PRIMARY KEY(bot, chat, topic, command, message)
             );
+            CREATE TABLE IF NOT EXISTS temporary_bills (
+                bot INTEGER, chat INTEGER, message INTEGER, topic INTEGER, author INTEGER,
+                command TEXT, draft INTEGER, created INTEGER, expires INTEGER,
+                PRIMARY KEY(bot, chat, message)
+            );
         """)
+
+    def track_bill(self, bot, chat, message, topic, author, command, *, lifetime, draft=False):
+        """Only temporary bot messages go here. Another person's prompt is independent."""
+        now = int(time())
+        with self.db:
+            self.db.execute(
+                "INSERT INTO temporary_bills VALUES(?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(bot,chat,message) DO UPDATE SET draft=excluded.draft, expires=excluded.expires",
+                (bot, chat, message, topic, author, command, draft, now, now + lifetime)
+            )
+            # A late OCR result or cancellation must not clear a newer prompt.
+            rows = self.db.execute(
+                "SELECT message FROM temporary_bills WHERE bot=? AND chat=? AND topic=? AND author=? "
+                "AND command=? AND draft=0 AND message<? AND created>? ORDER BY message",
+                (bot, chat, topic, author, command, message, now - 48 * 3600)
+            )
+            return [mid for mid, in rows]
+
+    def due_bills(self, bot):
+        now = int(time())
+        with self.db:
+            self.db.execute("DELETE FROM temporary_bills WHERE created<=?", (now - 48 * 3600,))
+            return self.db.execute(
+                "SELECT chat,message FROM temporary_bills WHERE bot=? AND expires<=?", (bot, now)
+            ).fetchall()
+
+    def forget_bills(self, bot, chat, messages):
+        with self.db:
+            self.db.executemany("DELETE FROM temporary_bills WHERE bot=? AND chat=? AND message=?",
+                                ((bot, chat, mid) for mid in messages))
 
     def remember_replies(self, scope, messages: list[int]) -> list[int]:
         """Store only bot message IDs and return earlier replies still eligible for deletion."""
@@ -86,7 +122,7 @@ class Ledger:
     def members(self, chat: int) -> dict[int, str]:
         return dict(self.db.execute("SELECT user,name FROM members WHERE chat=? ORDER BY user", (chat,)))
 
-    def record(self, chat: int, token: str, payer: int, shares: dict[int, int]) -> bool:
+    def record(self, chat: int, token: str, payer: int, shares: dict[int, int], *, bill=None) -> bool:
         """Atomically record an expense once, using a stable receipt token."""
         if (not shares or any(type(v) is not int or v < 0 for v in shares.values())
                 or sum(shares.values()) <= 0 or not set(shares) <= self.members(chat).keys()):
@@ -101,6 +137,11 @@ class Ledger:
             self.db.executemany("INSERT INTO shares VALUES(?,?,?)", (
                 (event.lastrowid, user, amount) for user, amount in shares.items()
             ))
+            if bill:
+                # Committing a debt and protecting its original message must be atomic.
+                bot, message = bill
+                self.db.execute("DELETE FROM temporary_bills WHERE bot=? AND chat=? AND message=?",
+                                (bot, chat, message))
         return True
 
     def debts(self, chat: int) -> list[tuple[int, int, int]]:

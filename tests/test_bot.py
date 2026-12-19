@@ -206,7 +206,8 @@ class TestBot(unittest.IsolatedAsyncioTestCase):
             message=self.msg, effective_chat=SimpleNamespace(id=-10),
             effective_user=SimpleNamespace(id=1, full_name="Лена", is_bot=False),
         )
-        self.ctx = SimpleNamespace(bot=SimpleNamespace(id=111, username="Bot", send_message=AsyncMock()))
+        self.ctx = SimpleNamespace(bot=SimpleNamespace(id=111, username="Bot", send_message=AsyncMock(),
+                                                     delete_messages=AsyncMock()))
 
     async def press(self, data, user):
         self.update.effective_user.id = user
@@ -438,6 +439,12 @@ class TestBot(unittest.IsolatedAsyncioTestCase):
             return RECEIPT
         self.bot.scanner.scan.side_effect = disconnected
         await self.bot.photo(self.update, self.ctx)
+
+        def disconnected_error(data):
+            self.bot.forget_chat(-10)
+            raise ValueError("unreadable")
+        self.bot.scanner.scan.side_effect = disconnected_error
+        await self.bot.photo(self.update, self.ctx)
         self.status.edit_text.assert_not_awaited()
         self.assertFalse(self.bot.drafts)
 
@@ -533,22 +540,26 @@ class TestBot(unittest.IsolatedAsyncioTestCase):
 
     async def test_expired_acknowledgment_and_edit_fallbacks(self):
         self.bot.drafts[-10, 7] = Draft(1, "id", RECEIPT)
+        # A newer request must survive replacement of this earlier draft.
+        self.db.track_bill(111, -10, 8, 0, 1, "check", lifetime=900)
         query = self.update.callback_query = AsyncMock(message=self.status, data="mode:0:0")
         query.answer.side_effect = TelegramError("expired")
         await self.bot.callback(self.update, self.ctx)
         query.edit_message_text.assert_awaited_once()
         self.assertIn("поровну", query.edit_message_text.call_args.args[0])
         query.edit_message_text.side_effect = TelegramError("uneditable")
-        self.ctx.bot.send_message.return_value.message_id = 8
+        self.ctx.bot.send_message.return_value.message_id = 9
         query.data = "person:1:2"
         await self.bot.callback(self.update, self.ctx)
         self.assertNotIn((-10, 7), self.bot.drafts)
-        self.assertEqual(self.bot.drafts[-10, 8].shares(), {1: 10775, 2: 10775})
-        query.message.message_id = 8
+        self.ctx.bot.delete_messages.assert_awaited_once_with(chat_id=-10, message_ids=[7])
+        self.assertEqual(self.bot.drafts[-10, 9].shares(), {1: 10775, 2: 10775})
+        query.message.message_id = 9
         query.data = "review:2:0"
         await self.bot.callback(self.update, self.ctx)
         query.data = "save:3:0"
         await self.bot.callback(self.update, self.ctx)
+        self.ctx.bot.delete_messages.assert_awaited_once_with(chat_id=-10, message_ids=[7])
         self.assertIn("Чек учтён", self.ctx.bot.send_message.call_args.args[1])
         self.assertEqual(set(mentions(self.ctx.bot.send_message.call_args)),
                          {("tg://user?id=1", "Лена"), ("tg://user?id=2", "Маша")})

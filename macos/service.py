@@ -15,7 +15,7 @@ from telegram.ext import (
 
 from receiptbot.bot import PRIVATE_HELP, ROSTER_NOTICE, build_app
 from receiptbot.ledger import Ledger
-from receiptbot.replies import reply_to_command
+from receiptbot.replies import delete_user_command, reply_to_command
 from .connect import DATA, claim, owner, write_file
 from .secret import read_token
 
@@ -111,6 +111,7 @@ def add_pairing(app, allowed, expected, *, expected_id=None):
         if (command == "/start" and context.args != ["split"]) or (command != "/start" and context.args):
             return
         groups = {c for c in allowed if c < 0}
+        was_connected = chat.id in groups
         disconnect = command == "/disconnect"
         if disconnect:
             groups.discard(chat.id)
@@ -135,6 +136,8 @@ def add_pairing(app, allowed, expected, *, expected_id=None):
                         f"{ROSTER_NOTICE}\n"
                         f"Владелец может отключить группу командой /disconnect@{bot.username}.")
         await reply_to_command(app.bot_data["receipt_bot"].ledger, update, context, command[1:], text)
+        if was_connected or chat.id in allowed:
+            await delete_user_command(update, context)
         raise ApplicationHandlerStop
 
     async def guard(update, context):

@@ -1,9 +1,13 @@
-"""Replace command responses without touching bills, votes or participants' messages."""
+"""Housekeeping for bot replies and handled text commands in connected groups."""
 import logging
 
 from telegram.error import TelegramError
 
 from .mentions import compose, send_text
+
+NOTICE_TTL = 2 * 60
+PHOTO_PROMPT_TTL = 15 * 60
+DRAFT_TTL = 24 * 3600
 
 
 def money_text(text: str):
@@ -13,6 +17,48 @@ def money_text(text: str):
 def topic_id(message):
     # Ordinary replies can also have a thread ID. Only forum topics need isolation.
     return message.message_thread_id if getattr(message, "is_topic_message", False) is True else None
+
+
+async def delete_user_command(update, context):
+    """Called only after a command handler has delivered its response."""
+    msg, chat, user, bot = update.message, update.effective_chat, update.effective_user, context.bot
+    if (getattr(chat, "type", None) not in ("group", "supergroup")
+            or not user or user.is_bot or getattr(msg, "sender_chat", None)
+            or not getattr(msg, "message_id", None) or not msg.text or not msg.text.startswith("/")):
+        return
+    _, addressed, target = msg.text.split()[0].partition("@")
+    if addressed and target.casefold() != bot.username.casefold():
+        return
+    try:
+        member = await bot.get_chat_member(chat_id=chat.id, user_id=bot.id)
+        if member.status == "administrator" and (chat.type == "group" or member.can_delete_messages):
+            await bot.delete_message(chat_id=chat.id, message_id=msg.message_id)
+    except TelegramError as exc:
+        # Never retry deletion of a participant's message or repeat their command.
+        logging.info("Could not remove text command (%s)", type(exc).__name__)
+
+
+async def delete_bills(ledger, bot, chat, messages):
+    """Only take IDs from the ledger's queue of temporary bot replies."""
+    for i in range(0, len(messages), 100):
+        batch = messages[i:i + 100]
+        try:
+            await bot.delete_messages(chat_id=chat, message_ids=batch)
+        except TelegramError:
+            break  # Expiration will retry, even after a restart.
+        ledger.forget_bills(bot.id, chat, batch)
+
+
+async def track_bill(ledger, bot, chat, source, author, command, message, *,
+                     lifetime=NOTICE_TTL, draft=False, replaces=None):
+    if not isinstance(message, int) or message <= 0:
+        return
+    previous = ledger.track_bill(bot.id, chat, message, topic_id(source) or 0, author, command,
+                                 lifetime=lifetime, draft=draft)
+    if replaces is not None:
+        # A failed edit can produce a new message after another /check has already started.
+        previous = [mid for mid in previous if mid == replaces]
+    await delete_bills(ledger, bot, chat, previous)
 
 
 async def reply_to_command(ledger, update, context, command, *texts, **options):

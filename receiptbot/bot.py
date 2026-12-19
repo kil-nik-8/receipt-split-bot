@@ -5,7 +5,7 @@ import hashlib
 import logging
 import os
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import time
@@ -20,7 +20,10 @@ from telegram.ext import Application, CallbackQueryHandler, CommandHandler, Defa
 from .amounts import parse_amount, parse_expense
 from .ledger import Ledger, split
 from .mentions import compose, mention, send_text
-from .replies import money_text, reply_to_command, topic_id
+from .replies import (
+    DRAFT_TTL, PHOTO_PROMPT_TTL, delete_bills, delete_user_command, money_text, reply_to_command,
+    topic_id, track_bill,
+)
 from .types import Item, Receipt, money
 from .voting import EDIT_EXAMPLES, PAGE, RESULT_PAGE, button, item_line, portions, preview, summary, tally
 
@@ -69,7 +72,7 @@ class Draft:
     shared_to: str | None = None
     page: int = 0
     revision: int = 0
-    expires: float = field(default_factory=lambda: monotonic() + 86400)
+    expires: float = field(default_factory=lambda: monotonic() + DRAFT_TTL)
     private: bool = False
     rating: int | None = None
     expense_name: str | None = None
@@ -356,25 +359,43 @@ class Bot:
             or (msg.caption or "").lower().strip() in ("/check", f"/check@{context.bot.username.lower()}")
         ):
             return
+        track = partial(track_bill, self.ledger, context.bot, chat, msg, user.id, "check")
+        version = self.access_version[chat]
+
+        def connected():
+            return self.accept(update) and version == self.access_version[chat]
+
         media = msg.photo[-1] if msg.photo else msg.document
         if media.file_size and media.file_size > 10 * 1024 * 1024:
-            await msg.reply_text(money_text("Отправь фото до 10 МБ."))
+            notice = await msg.reply_text("Отправь фото до 10 МБ.")
+            if connected():
+                await track(notice.message_id)
             return
-        version = self.access_version[chat]
-        status = await msg.reply_text(money_text("Читаю чек…"))
+        status = await msg.reply_text("Читаю чек…")
+        if not connected():
+            return
+        await track(status.message_id, draft=True, lifetime=DRAFT_TTL)
         try:
             async with self.lock:
+                if not connected():
+                    return
                 f = await media.get_file()
                 data = bytes(await f.download_as_bytearray())
                 receipt = await asyncio.to_thread(self.scan, data)
         except Exception as exc:
             logging.warning("Receipt scan failed (%s)", type(exc).__name__)
-            await status.edit_text(money_text("Не удалось прочитать фото. Попробуй более чёткий снимок JPEG/PNG."))
+            if connected():
+                await track(status.message_id)
+                if connected():
+                    await status.edit_text("Не удалось прочитать фото. Попробуй более чёткий снимок JPEG/PNG.")
             return
-        if not self.accept(update) or version != self.access_version[chat]:
+        if not connected():
             return
         private = msg.chat.type == "private"
-        if not private:
+        if private:
+            # A personal OCR review is useful on its own, even without a group expense.
+            self.ledger.forget_bills(context.bot.id, chat, [status.message_id])
+        else:
             self.ledger.join(chat, user.id, display_name(user))
         token = hashlib.sha256(receipt.receipt_id.encode() if receipt.receipt_id else data).hexdigest()
         draft = Draft(user.id, token, receipt, private=private, share_enabled=private and self.group_sharing)
@@ -382,17 +403,20 @@ class Bot:
         text, keyboard = draft.private_preview() if private else draft.preview(self.names(chat))
         await send_text(status.edit_text, text, reply_markup=keyboard)
 
-    async def expense(self, msg, user, args):
+    async def expense(self, msg, user, args, track):
         if msg.chat.type not in ("group", "supergroup"):
-            await msg.reply_text(money_text("Отправь команду в подключённой группе, например /expense 1200 Такси."))
-            return
-        if msg.sender_chat:
-            await msg.reply_text(money_text("Отправь команду от своего имени, чтобы я знал, кто заплатил."))
-            return
-        try:
-            amount, name = parse_expense(args)
-        except ValueError as exc:
-            await msg.reply_text(money_text(str(exc)))
+            error = "Отправь команду в подключённой группе, например /expense 1200 Такси."
+        elif msg.sender_chat:
+            error = "Отправь команду от своего имени, чтобы я знал, кто заплатил."
+        else:
+            try:
+                amount, name = parse_expense(args)
+                error = None
+            except ValueError as exc:
+                error = str(exc)
+        if error:
+            notice = await msg.reply_text(error)
+            await track(notice.message_id)
             return
         chat = msg.chat.id
         # A redelivered command is the same expense. Two identical taxi rides are not.
@@ -402,10 +426,18 @@ class Bot:
         text, keyboard = draft.preview(self.names(chat))
         sent = await send_text(msg.reply_text, text, reply_markup=keyboard)
         self.drafts[chat, sent.message_id] = draft
+        await track(sent.message_id, draft=True, lifetime=DRAFT_TTL)
 
     async def command(self, update, context):
+        await self.handle_command(update, context)
+        if self.accept(update):
+            await delete_user_command(update, context)
+
+    async def handle_command(self, update, context):
         msg, chat, user = update.message, update.effective_chat.id, update.effective_user
         command = msg.text.split()[0].split("@")[0][1:].lower()
+        if command == "expanse":
+            command = "expense"
         respond = partial(reply_to_command, self.ledger, update, context, command)
         if command == "id":
             await respond(str(chat))
@@ -418,8 +450,9 @@ class Bot:
                 )
             return
         args = context.args
+        track = partial(track_bill, self.ledger, context.bot, chat, msg, user.id, command)
         if command == "expense":
-            await self.expense(msg, user, args)
+            await self.expense(msg, user, args, track)
         elif command == "stats":
             if msg.chat.type != "private":
                 await respond("Статистика распознавания доступна в личном чате.")
@@ -434,8 +467,9 @@ class Bot:
             self.ledger.join(chat, user.id, display_name(user))
             await respond("Готово. В открытом расчёте нажми «Обновить».")
         elif command == "check":
-            await msg.reply_text(money_text("Пришли фото чека в ответ."), do_quote=True,
-                                 reply_markup=ForceReply(selective=True))
+            prompt = await msg.reply_text("Пришли фото чека в ответ.", do_quote=True,
+                                          reply_markup=ForceReply(selective=True))
+            await track(prompt.message_id, lifetime=PHOTO_PROMPT_TTL)
         elif command == "balance":
             await respond(*self.balance_messages(chat))
         elif command == "paid":
@@ -522,6 +556,8 @@ class Bot:
         draft.shared_to = draft.destinations[chat]
         draft.destinations.clear()
         draft.revision += 1
+        await track_bill(self.ledger, context.bot, chat, message, user.id, "check",
+                         message.message_id, draft=True, lifetime=DRAFT_TTL)
 
     async def publish(self, query, context, key, text, keyboard=None, *, notice=None):
         # A stale callback acknowledgement must not hide a successful change.
@@ -534,8 +570,23 @@ class Bot:
             message = await send_text(context.bot.send_message, text, chat_id=key[0],
                                       message_thread_id=topic_id(query.message), **options)
             if keyboard is not None and key in self.drafts:
-                self.drafts[key[0], message.message_id] = self.drafts.pop(key)
+                draft = self.drafts.pop(key)
+                self.drafts[key[0], message.message_id] = draft
+                if not draft.private:
+                    track = partial(track_bill, self.ledger, context.bot, key[0], query.message,
+                                    draft.owner, "expense" if draft.expense_name else "check", replaces=key[1])
+                    await track(key[1])
+                    await track(message.message_id, draft=True,
+                                lifetime=max(0, int(draft.expires - monotonic())))
             return message
+
+    async def close_without_debt(self, query, context, key, draft, text):
+        track = partial(track_bill, self.ledger, context.bot, key[0], query.message,
+                        draft.owner, "expense" if draft.expense_name else "check", replaces=key[1])
+        await track(key[1])
+        replacement = await self.publish(query, context, key, text)
+        if replacement:
+            await track(replacement.message_id)
 
     async def publish_result(self, query, context, key, messages, *, paid=False):
         first = await self.publish(query, context, key, messages[0])
@@ -587,7 +638,7 @@ class Bot:
                 return
             if action == "cancel":
                 del self.drafts[key]
-                await self.publish(query, context, key, money_text("Проверка завершена. Твои оценки — /stats"))
+                await self.close_without_debt(query, context, key, draft, "Проверка завершена. Твои оценки — /stats")
                 return
             if (action in ("groups", "share", "back") and draft.share_enabled
                     and self.group_sharing and chat == user and draft.can_assign and not draft.shared_to):
@@ -625,7 +676,7 @@ class Bot:
                 await query.answer("Доступно только плательщику.")
                 return
             kind = "Расход" if draft.expense_name else "Чек"
-            messages = [f"{kind} отменён."]
+            notice = f"{kind} отменён."
             if action == "save":
                 if not draft.reviewing:
                     await query.answer("Сначала подведи итог и проверь доли.")
@@ -636,15 +687,18 @@ class Bot:
                     await query.answer(str(exc))
                     return
                 if not draft.has_transfer(shares):
-                    messages = [compose(*summary(draft, names), sep="\n")]
-                elif self.ledger.record(chat, draft.token, user, shares):
+                    notice = compose(*summary(draft, names), sep="\n")
+                elif self.ledger.record(chat, draft.token, user, shares, bill=(context.bot.id, key[1])):
+                    del self.drafts[key]
                     lines = [f"{kind} учтён", *summary(draft, names), "Все долги — /balance"]
-                    messages = [compose(*lines[i:i + RESULT_PAGE], sep="\n")
+                    messages = [money_text(compose(*lines[i:i + RESULT_PAGE], sep="\n"))
                                 for i in range(0, len(lines), RESULT_PAGE)]
+                    await self.publish_result(query, context, key, messages)
+                    return
                 else:
-                    messages = [f"Этот {kind.lower()} уже учтён."]
+                    notice = f"Этот {kind.lower()} уже учтён."
             del self.drafts[key]
-            await self.publish_result(query, context, key, [money_text(text) for text in messages])
+            await self.close_without_debt(query, context, key, draft, notice)
             return
         if action == "refresh":
             # Keep current callbacks when the roster has not changed.
@@ -681,6 +735,13 @@ class Bot:
 
     async def expire(self, context):
         self.drafts = {k: v for k, v in self.drafts.items() if v.expires > monotonic()}
+        due = defaultdict(list)
+        for chat, mid in self.ledger.due_bills(context.bot.id):
+            if chat in self.allowed and (chat, mid) not in self.drafts:
+                due[chat].append(mid)
+        for chat, messages in due.items():
+            if chat in self.allowed:
+                await delete_bills(self.ledger, context.bot, chat, messages)
 
 
 def build_app(token: str, ledger: Ledger, allowed: set[int], *, client=None, group_sharing=False):
@@ -693,7 +754,8 @@ def build_app(token: str, ledger: Ledger, allowed: set[int], *, client=None, gro
     app = builder.build()
     bot = Bot(ledger, allowed, group_sharing=group_sharing)
     app.bot_data["receipt_bot"] = bot
-    commands = ["start", "help", "check", "expense", "join", "balance", "paid", "total", "item", "remind", "id", "stats"]
+    commands = ["start", "help", "check", "expense", "expanse", "join", "balance", "paid",
+                "total", "item", "remind", "id", "stats"]
     normal = filters.UpdateType.MESSAGE
     app.add_handler(CommandHandler(commands, bot.command, filters=normal))
     app.add_handler(CallbackQueryHandler(bot.callback))
@@ -703,7 +765,7 @@ def build_app(token: str, ledger: Ledger, allowed: set[int], *, client=None, gro
     ordinary = normal & filters.ChatType.GROUPS & ~filters.StatusUpdate.ALL & ~filters.COMMAND
     app.add_handler(MessageHandler(ordinary, bot.remember_sender), group=1)
     app.job_queue.run_daily(bot.remind, time(18, tzinfo=ZoneInfo("Europe/Moscow")), days=(0,))
-    app.job_queue.run_repeating(bot.expire, interval=3600)
+    app.job_queue.run_repeating(bot.expire, interval=30)
     return app
 
 
