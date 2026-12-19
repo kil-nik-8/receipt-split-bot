@@ -410,7 +410,7 @@ class Bot:
         token = hashlib.sha256(receipt.receipt_id.encode() if receipt.receipt_id else data).hexdigest()
         draft = Draft(user.id, token, receipt, private=private, share_enabled=private and self.group_sharing)
         if self.mini and self.mini.enabled(chat) and not private:
-            self.mini.attach(draft)
+            self.mini.attach(draft, chat)
             draft.photo_file_id = media.file_id
         self.drafts[chat, status.message_id] = draft
         text, keyboard = draft.private_preview() if private else draft.preview(self.names(chat))
@@ -468,7 +468,7 @@ class Bot:
         draft = Draft(user.id, token, Receipt([], amount), expense_name=name,
                       expense_reply_id=msg.message_id if from_reply else None)
         if self.mini and self.mini.enabled(chat):
-            self.mini.attach(draft)
+            self.mini.attach(draft, chat)
         self.ledger.join(chat, user.id, display_name(user))
         text, keyboard = draft.preview(self.names(chat))
         sent = await send_text(msg.reply_text, text, reply_markup=keyboard)
@@ -501,7 +501,7 @@ class Bot:
             if self.mini and self.mini.enabled(chat):
                 await self.mini.refresh_launch()
                 await respond("Collector · Чеки, расходы и баланс группы",
-                              reply_markup=self.mini.keyboard())
+                              reply_markup=self.mini.keyboard(chat))
             else:
                 await respond("Откройте /app в подключённой группе с миниаппом.")
         elif command == "expense":
@@ -605,7 +605,7 @@ class Bot:
             raise ValueError("Сначала выбери подключённую группу.")
         group = Draft(user.id, draft.token, Receipt(list(draft.items), draft.total))
         if self.mini and self.mini.enabled(chat):
-            self.mini.attach(group)
+            self.mini.attach(group, chat)
         payer = display_name(user)
         text, keyboard = group.preview({user.id: payer})
         message = await send_text(context.bot.send_message, text, chat_id=chat, reply_markup=keyboard)

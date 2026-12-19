@@ -90,7 +90,8 @@ def add_pairing(app, allowed, expected, *, expected_id=None):
         activate(bot.id, current)
         if os.getenv("COLLECTOR_URL"):
             from receiptbot.mini import start_mini
-            await start_mini(application, os.environ["COLLECTOR_URL"], int(os.environ["COLLECTOR_CHAT"]))
+            legacy = os.getenv("COLLECTOR_CHAT")
+            await start_mini(application, os.environ["COLLECTOR_URL"], int(legacy) if legacy else None)
         status("ready", bot)
 
     async def start(update, context):
@@ -139,6 +140,8 @@ def add_pairing(app, allowed, expected, *, expected_id=None):
                         "фотографией чека. Каждый сможет отметить свои позиции.\n"
                         f"{ROSTER_NOTICE}\n"
                         f"Владелец может отключить группу командой /disconnect@{bot.username}.")
+                if getattr(app.bot_data["receipt_bot"], "mini", None):
+                    text += f"\nОткрыть Collector в этой группе — /app@{bot.username}."
         await reply_to_command(app.bot_data["receipt_bot"].ledger, update, context, command[1:], text)
         if was_connected or chat.id in allowed:
             await delete_user_command(update, context)

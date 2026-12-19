@@ -11,6 +11,8 @@ let names = new Map();
 let ids = [];
 let stack = [];
 let polling = null;
+let lastRefresh = 0;
+let picker = null;
 let busy = false;
 let appearance = tg?.colorScheme || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
 const route = () => stack.at(-1);
@@ -116,15 +118,20 @@ const logo = `<svg width="33" height="33" viewBox="0 0 36 36" aria-hidden="true"
 <path d="m7 18.5 5.7-8.6 4.7 7.3 7.8.1-5.8 9.1h-7Z" fill="white"/>
 <path d="m17.4 17.2 7.8.1 3.9-5.8h-7.9Z" fill="#a5baff"/></svg>`;
 function header(title,inside) {
+  if (route().view==='groups') {
+    return `<header class="bar">${inside?circle('back','ArrowLeft','Назад'):logo}
+      <h1 class="grow">${esc(title)}</h1>${circle('groups','RotateCcw','Обновить список групп')}</header>`;
+  }
   if (inside) {
     const right = route().view==='bill' ? circle('refresh','RotateCcw','Обновить чек') :
       (route().view==='edit' && route().photo ? circle('photo','Image','Посмотреть фото') : '');
     return `<header class="bar">${circle('back','ArrowLeft','Назад')}<div class="vbox grow">
-      <h1>${esc(title)}</h1><small class="cut">${esc(state.group)}</small></div>${right}</header>`;
+      <h1>${esc(title)}</h1><small class="cut">${esc(state.groupLabel)}</small></div>${right}</header>`;
   }
   const dark=appearance==='dark';
-  return `<header class="bar"><div class="brand">${logo}<div class="vbox grow"><h1>${esc(title)}</h1>
-    <small class="cut">${esc(state.group)}</small></div></div>
+  const switcher=button('groups',`<span class="cut">${esc(state.groupLabel)}</span>${icon('ChevronRight',15)}`,
+    'switcher',`aria-label="Выбрать группу. Текущая группа — ${esc(state.groupLabel)}"`);
+  return `<header class="bar"><div class="brand">${logo}<div class="vbox grow"><h1>${esc(title)}</h1>${switcher}</div></div>
     ${circle('refresh','RotateCcw','Обновить') + circle('theme',dark?'Sun':'Moon',dark?'Светлая тема':'Тёмная тема')}
     ${button('members',avatar(state.me),'iconbtn','aria-label="Участники группы"')}</header>`;
 }
@@ -191,9 +198,23 @@ function bills() {
     goButton('expense','Расход без чека','Plus','');
 }
 function members() {
-  return heading(state.group)+section(ownFirst().map(id=>row(avatar(id),label(id),'','')).join(''))+
+  return heading(state.groupLabel)+section(ownFirst().map(id=>row(avatar(id),label(id),'','')).join(''))+
     info('Если кого-то не хватает, попросите его отправить /join в этой группе и нажмите «Обновить список».')+
     goButton('refresh','Обновить список','RotateCcw');
+}
+function groups(p) {
+  if (!p.groups.length) {
+    return section(empty('Пока нет доступных групп. Откройте /app в чате с ботом.'))+
+      goButton('groups','Проверить ещё раз','RotateCcw');
+  }
+  const list=p.groups.map(({label:title,key},index)=>{
+    const active=key===state?.groupKey;
+    const initial=[...title.trim()][0]||'#';
+    const badge=`<span class="avatar a${index%5}" aria-hidden="true">${esc(initial.toUpperCase())}</span>`;
+    return row(badge,title,active?'Текущая группа':'',active?check(true):chevron,
+      'switch:'+index,active?'aria-current="true"':'');
+  }).join('');
+  return section(list,'group-list')+note('У каждой группы свои чеки, баланс и история.');
 }
 function history(p) {
   const filter=p.filter||0;
@@ -260,7 +281,7 @@ function expense(p) {
     <label>Назначение<input name="title" value="${esc(p.title)}" maxlength="80" placeholder="Например, такси до дома" required></label>
     <div class="sep"></div>${row(avatar(state.me),'Плательщик',label(state.me),'')}`,'inset')}
     ${participantList(p)}<div class="sm section" aria-live="polite" id="split"></div>${errorBox}
-    ${info('Голосование появится в группе «'+state.group+'». Долги изменятся после вашего подтверждения.')}
+    ${info('Голосование появится в группе «'+state.groupLabel+'». Долги изменятся после вашего подтверждения.')}
     <div class="actions"><button type="submit" class="action primary">Создать голосование ${icon('ArrowRight',18)}</button></div>
   </form>`;
 }
@@ -393,7 +414,7 @@ function edit(p) {
     goButton('reloadEdit','Загрузить из группы вместо моих правок','RotateCcw',''):'';
   return (p.photo?button('photo',icon('Image',18)+'Посмотреть оригинал','link invoice'):'')+
     section(rows+target,'inset')+conflict+
-    info(manual?'Голосование появится в группе «'+state.group+'». Долги изменятся после вашего подтверждения.':
+    info(manual?'Голосование появится в группе «'+state.groupLabel+'». Долги изменятся после вашего подтверждения.':
       'После сохранения все отметки участников будут сброшены.')+
     errorBox+goButton('saveLines',manual?'Создать голосование':p.conflict?'Заменить моими данными и сбросить отметки':'Сохранить и сбросить отметки','Check');
 }
@@ -436,27 +457,29 @@ function upload(p) {
   if (p.pending) return section(`<div class="scanning"><img alt="Чек" src="${esc(p.url)}"></div>
     <h2 role="status">Распознаю позиции…</h2><small>Не закрывайте приложение до завершения.</small>`,'minihero');
   return section(`<img class="preview" alt="Фото для распознавания" src="${esc(p.url)}">`,'inset')+
-    info('Бот распознает фото и отправит голосование в группу «'+state.group+'». Участники смогут открыть оригинал. Долги изменятся только после подтверждения.')+
+    info('Бот распознает фото и отправит голосование в группу «'+state.groupLabel+'». Участники смогут открыть оригинал. Долги изменятся только после подтверждения.')+
     errorBox+goButton('scan','Распознать и открыть голосование','ScanLine')+goButton('back','Отмена','','');
 }
-async function pickFile(file) {
-  if (!file||busy) return;
+async function pickFile(file,input) {
+  const previous=picker;
+  if (!previous||previous.input!==input||previous.route!==route()||busy||!state||!file) return;
   if (!file.size||file.size>10*1024*1024) return warn('Выберите непустое фото до 10 МБ.');
   if (!['image/jpeg','image/webp','image/png'].includes(file.type)) return warn('Поддерживаются JPEG, PNG и WebP. Выберите другой снимок.');
-  const previous=route(), url=URL.createObjectURL(file);
+  const url=previous.url=URL.createObjectURL(file);
   const image=new Image();
   image.src=url;
   try {
     await image.decode();
-    if (previous!==route()||busy) {URL.revokeObjectURL(url);return}
+    if (previous!==picker||previous.route!==route()||busy) return;
     if (image.naturalWidth*image.naturalHeight>28000000||Math.min(image.naturalWidth,image.naturalHeight)<30) {
-      URL.revokeObjectURL(url);
       return warn('Выберите снимок до 28 мегапикселей и не меньше 30 пикселей по короткой стороне.');
     }
+    previous.url=null;
     go('upload',{file,url});
   } catch {
-    URL.revokeObjectURL(url);
-    warn('Не удалось открыть фото. Попробуйте выбрать другой снимок.');
+    if (previous===picker&&previous.route===route()) warn('Не удалось открыть фото. Попробуйте выбрать другой снимок.');
+  } finally {
+    if (previous===picker) clearPicker();
   }
 }
 function confirmPage(p) {
@@ -467,6 +490,7 @@ function confirmPage(p) {
 
 // Keep forms in memory. A suspended editor retains its original revision.
 const pages={
+  groups:['Выберите группу',groups],
   home:['Collector',home],bills:['Чеки',bills],history:['История',history],balance:['Баланс',balances],
   members:['Участники',members],detail:['Подробности',detail],pair:['Перевод',pair],pay:['Подтверждение',pay],
   expense:['Новый расход',expense],edit:['Проверить чек',edit],dish:['Кто делит?',chooseDish],
@@ -492,7 +516,8 @@ function render(position=null) {
   const detailsOpen=stage.querySelector('details')?.open;
   const priorScroll=stage.querySelector('.pick')?.scrollLeft || 0;
   const html=pages[p.view][1](p);
-  stage.innerHTML=header(titleFor(p),inside)+`<main class="${inside?'bottom':''}">${html}</main>`+(inside?'':footer());
+  const showNav=!inside&&p.view!=='groups';
+  stage.innerHTML=header(titleFor(p),inside)+`<main class="${showNav?'':'bottom'}">${html}</main>`+(showNav?footer():'');
   if (p.view==='expense'||p.view==='dish') previewShares(p);
   if (p.view==='edit') updateMatch(p);
   if (inside) tg.BackButton?.show(); else tg.BackButton?.hide();
@@ -509,7 +534,7 @@ function render(position=null) {
 function notify(text) {
   clearTimeout(notify.timeout);
   status.textContent=text;
-  notify.timeout=setTimeout(()=>status.textContent='',4500);
+  if (text) notify.timeout=setTimeout(()=>status.textContent='',4500);
 }
 function warn(text) {
   const box=stage.querySelector('.err');
@@ -521,18 +546,25 @@ function warn(text) {
 function clearPage(p) {
   if (p?.url) URL.revokeObjectURL(p.url);
 }
+function clearPicker() {
+  clearPage(picker);
+  if (picker) picker.input.value='';
+  picker=null;
+}
 function stopPolling() {
   polling?.abort();
   polling=null;
 }
 function replace(path) {
   stopPolling();
+  clearPicker();
   stack.forEach(clearPage);
   stack=path;
   render(0);
 }
 function go(view,extra={}) {
   stopPolling();
+  clearPicker();
   route().scroll=window.scrollY;
   stack.push({view,...extra});
   render(0);
@@ -543,6 +575,7 @@ function tab(view) {
 function back() {
   if (stack.length<2) return;
   stopPolling();
+  clearPicker();
   clearPage(stack.pop());
   render(route().scroll||0);
 }
@@ -556,21 +589,32 @@ function openBill(id,replaceStack=false) {
   if (replaceStack) replace([{view:'bills'},{view:'bill',...opts}]);
   else go('bill',opts);
 }
-function launchScreen(text,retry=false) {
+function clearGroup() {
   stopPolling();
+  lastRefresh=0;
+  clearPicker();
+  notify('');
   stack.forEach(clearPage);
   stack=[];
   state=null;
   names.clear();ids=[];
   tg?.BackButton?.hide();
+}
+function launchScreen(text,recovery='') {
+  clearGroup();
+  const button=recovery==='groups'?action('groups','Выбрать другую группу'):
+    recovery==='retry'?action('retry','Обновить','RotateCcw'):'';
   stage.innerHTML=`<main class="first center">${logo}<h1>Collector</h1><p>${esc(text)}</p>
-    ${retry?action('retry','Обновить','RotateCcw'):''}</main>`;
+    ${button}</main>`;
+  window.scrollTo(0,0);
 }
 function applyTheme() {
   root.dataset.theme=appearance;
   document.documentElement.dataset.theme=appearance;
 }
-function install(data) {
+function install(data,choice) {
+  data.groupLabel = choice?.title === data.group ? choice.label :
+    state?.groupKey === data.groupKey && state.group === data.group ? state.groupLabel : data.group;
   state=data;
   names=new Map(data.people.map(user=>[user.id,user.name]));
   ids=[...names.keys()];
@@ -578,8 +622,14 @@ function install(data) {
 class ServiceError extends Error {
   constructor(code,message) {super(message);this.code=code}
 }
-async function request(path,data,controller=new AbortController()) {
+// A launch selects the initial group only. Every scoped read or write pins the
+// selected key, even when two chats happen to have identical message IDs.
+const validKey = key=>typeof key==='string'&&/^[\x21-\x7e]+$/.test(key);
+async function request(path,data,controller=new AbortController(),group=state?.groupKey,me=state?.me) {
   const scan=path==='/scan';
+  const selecting=path==='/api'&&data.action==='groups';
+  const initial=path==='/api'&&data.action==='state'&&group==null;
+  if (!validKey(group)&&!(group==null&&(initial||selecting))) throw new ServiceError(403);
   const timer=setTimeout(()=>controller.abort(),scan?180000:30000);
   try {
     const response=await fetch(path,{
@@ -587,6 +637,7 @@ async function request(path,data,controller=new AbortController()) {
       referrerPolicy:'same-origin',signal:controller.signal,
       headers:{
         'X-Telegram-Init-Data':tg.initData,'X-Launch':launch,
+        ...(group==null?{}:{'X-Group':group}),
         'Content-Type':scan?data.type:'application/json'
       },
       body:scan?data:JSON.stringify(data)
@@ -603,14 +654,23 @@ async function request(path,data,controller=new AbortController()) {
       return image;
     }
     const result=await response.json();
-    if (!Array.isArray(result.people)||!Array.isArray(result.drafts)) throw new ServiceError(500,'Недоступны данные группы.');
+    if (!Number.isSafeInteger(result?.me)||(me!=null&&result.me!==me)) throw new ServiceError(403);
+    if (selecting||(initial&&Array.isArray(result.groups))) {
+      if (!Array.isArray(result.groups)||result.groups.some(g=>!validKey(g?.key)||typeof g.title!=='string')) {
+        throw new ServiceError(500,'Не удалось получить список групп.');
+      }
+      return {me:result.me,groups:result.groups.map(({key,title})=>({key,title}))};
+    }
+    if (!validKey(result.groupKey)||(group!=null&&result.groupKey!==group)) throw new ServiceError(403);
+    if (typeof result.group!=='string'||!Array.isArray(result.people)||!Array.isArray(result.drafts)||
+        !Array.isArray(result.debts)||!Array.isArray(result.history)) throw new ServiceError(500,'Недоступны данные группы.');
     return result;
   } finally {clearTimeout(timer)}
 }
 const loadState = controller=>request('/api',{action:'state'},controller);
 const unauth = err=>[401,403].includes(err.code);
 function problemText(err) {
-  if (unauth(err)) return 'Доступ не подтверждён. Откройте приложение заново командой /app в подключённой группе.';
+  if (unauth(err)) return 'Не удалось подтвердить доступ. Выберите другую группу или откройте /app в нужном чате.';
   if (err instanceof ServiceError) return err.message;
   return 'Нет ответа от сервера. Проверьте соединение и обновите данные.';
 }
@@ -619,22 +679,67 @@ function setBusy(next) {
   stage.setAttribute('aria-busy',String(next));
   stage.inert=next;
 }
-async function start() {
+function showGroups({me,groups}) {
+  // Disambiguate only the caller's visible groups, without exposing Telegram IDs.
+  const byTitle = new Map();
+  for (const g of groups) {
+    const title=g.title.trim().toLowerCase();
+    if (!byTitle.has(title)) byTitle.set(title,[]);
+    byTitle.get(title).push(g);
+  }
+  for (const same of byTitle.values()) {
+    same.forEach((g,i)=>{g.label=same.length>1 ? g.title+' · №'+(i+1) : g.title});
+  }
+  const current=groups.find(g=>g.key===state?.groupKey);
+  if (state&&!current) clearGroup();
+  if (state&&current.title===state.group) state.groupLabel=current.label;
+  if (!state) return replace([{view:'groups',me,groups}]);
+  if (route().view==='groups') {
+    Object.assign(route(),{me,groups});
+    return render();
+  }
+  go('groups',{me,groups});
+}
+async function listGroups() {
+  if (busy||!tg?.initData) return;
+  stopPolling();
+  clearPicker();
+  notify('');
+  setBusy(true);
+  try {
+    showGroups(await request('/api',{action:'groups'},undefined,state?.groupKey,state?.me??route()?.me));
+  } catch(err) {
+    if (unauth(err)||!state) launchScreen(problemText(err),'groups');
+    else notify(problemText(err));
+  } finally {setBusy(false)}
+}
+function selectGroup(index) {
+  const p=route();
+  if (p?.view!=='groups'||!Number.isInteger(index)||!p.groups[index]) return;
+  const key=p.groups[index].key;
+  if (state?.groupKey===key) return back();
+  return start(key,p.me,p.groups[index]);
+}
+async function start(key,me,choice) {
+  if (busy) return;
   if (!tg?.initData) {
     launchScreen('В группе Telegram отправьте /app и нажмите кнопку бота, чтобы открыть общие расходы.');
     return;
   }
   setBusy(true);
+  launchScreen(key?'Открываю группу…':'Открываю расходы группы…');
   try {
-    install(await loadState());
-    if (state.focus!=null) openBill(state.focus,true);
-    else if (launch.startsWith('receipt_')) {
+    const data=await request('/api',{action:'state'},undefined,key,me);
+    if (data.groups) return showGroups(data);
+    install(data,choice);
+    if (!key&&state.focus!=null) openBill(state.focus,true);
+    else if (!key&&launch.startsWith('receipt_')) {
       tab('bills');
       notify('Чек из ссылки уже закрыт или истёк срок голосования. Проверьте историю.');
     } else tab('home');
     if (state.notice) notify(state.notice);
   } catch(err) {
-    launchScreen(problemText(err),true);
+    launchScreen(problemText(err),unauth(err)||key?'groups':'retry');
   } finally {setBusy(false)}
 }
 async function refreshAfterConflict(error) {
@@ -642,7 +747,7 @@ async function refreshAfterConflict(error) {
   try {
     install(await loadState());
   } catch(err) {
-    if (unauth(err)) launchScreen(problemText(err));
+    if (unauth(err)) launchScreen(problemText(err),'groups');
     else notify(problemText(error)+' Обновите данные.');
     return;
   }
@@ -690,9 +795,9 @@ async function send(payload,endpoint='/api') {
     }
     if (state.notice||feedback) notify(state.notice||feedback);
   } catch(err) {
+    if (unauth(err)) return launchScreen(problemText(err),'groups');
     if (scan) {old.pending=false;render(0)}
-    if (unauth(err)) launchScreen(problemText(err),true);
-    else if (err.code===409) await refreshAfterConflict(err);
+    if (err.code===409) await refreshAfterConflict(err);
     else warn(problemText(err));
   } finally {setBusy(false)}
 }
@@ -701,7 +806,6 @@ function mutate(action,extra={},source=bill(route().id)) {
   return send({action,id:source.id,revision:source.revision,...extra});
 }
 // A background read never overwrites a form, a newer vote or an acknowledgement.
-let lastRefresh=0;
 async function sync(force=false) {
   if (!state||busy||polling||document.hidden) return;
   const p=route();
@@ -712,7 +816,6 @@ async function sync(force=false) {
   try {
     const updated=await loadState(active);
     if (active!==polling||p!==route()||busy) return;
-    if (updated.me!==state.me) return launchScreen('Откройте приложение заново через /app.');
     const different=['group','people','drafts','version'].some(key=>JSON.stringify(state[key])!==JSON.stringify(updated[key]));
     if (!different) return;
     const before=p.view==='bill'&&bill(p.id);
@@ -723,7 +826,7 @@ async function sync(force=false) {
     render(current&&before&&current.reviewing!==before.reviewing?0:null);
   } catch(err) {
     if (active!==polling) return;
-    if (unauth(err)) launchScreen(problemText(err),true);
+    if (unauth(err)) launchScreen(problemText(err),'groups');
     else if (p.view==='bill') notify('Не удалось обновить чек. Нажмите «Обновить».');
   } finally {
     if (active===polling) polling=null;
@@ -754,7 +857,12 @@ function handle(cmd,a,z) {
     case 'pay':if (p.d.to===state.me) go('pay',{d:p.d,version:p.version});return;
     case 'settle':return send({action:'settle',from:p.d.from,version:p.version});
     case 'camera':
-    case 'gallery':return root.querySelector('#'+cmd).click();
+    case 'gallery':{
+      clearPicker();
+      const input=root.querySelector('#'+cmd);
+      picker={input,route:p};
+      return input.click();
+    }
     case 'scan':return send(p.file,'/scan');
     case 'photo':return send({id:p.id},'/photo');
     case 'zoom':p.zoom=!p.zoom;return render();
@@ -812,6 +920,7 @@ function handle(cmd,a,z) {
 }
 stage.addEventListener('input',event=>{
   const el=event.target,p=route();
+  if (!state||!p||el.isConnected===false) return;
   const box=stage.querySelector('.err');
   if (box) box.textContent='';
   if (p.view==='expense') {
@@ -831,8 +940,10 @@ stage.addEventListener('submit',event=>{
 });
 stage.addEventListener('click',event=>{
   const el=event.target.closest('button[data-act]');
-  if (!el||el.disabled||busy) return;
+  if (!el||el.isConnected===false||el.disabled||busy) return;
   if (el.dataset.act==='retry') return start();
+  if (el.dataset.act==='groups') return listGroups();
+  if (el.dataset.act.startsWith('switch:')) return selectGroup(Number(el.dataset.act.slice(7)));
   if (!state) return;
   handle(...el.dataset.act.split(':'));
 });
@@ -840,7 +951,7 @@ root.querySelectorAll('input[type="file"]').forEach(el=>{
   el.addEventListener('change',()=>{
     const file=el.files[0];
     el.value='';
-    pickFile(file);
+    pickFile(file,el);
   });
 });
 root.addEventListener('keydown',e=>{if(e.key==='Escape'&&!busy) back()});

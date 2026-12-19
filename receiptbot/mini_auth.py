@@ -11,7 +11,7 @@ class Denied(Exception):
 
 
 def identity(raw: str, token: str, launch: str = "", *, now: int | None = None) -> tuple[int, str]:
-    """The launch parameter selects an existing view, never a user or a chat."""
+    """A launch hint can select a view. Only the signed user ID identifies the caller."""
     if not raw or len(raw) > 8000 or not raw.isascii():
         raise Denied
     try:

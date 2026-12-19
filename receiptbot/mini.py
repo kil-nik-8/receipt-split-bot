@@ -1,6 +1,7 @@
 """Collector transport. Run inside the single polling process, behind TLS on nginx."""
 import asyncio
 import hashlib
+import hmac
 import json
 import re
 import secrets
@@ -11,7 +12,7 @@ from urllib.parse import urlsplit
 
 from aiohttp import web
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
-from telegram.error import BadRequest, TelegramError
+from telegram.error import BadRequest, Forbidden, TelegramError
 from telegram.ext import ApplicationHandlerStop, CommandHandler, filters
 
 from . import mini_logic
@@ -43,21 +44,43 @@ def image_type(data):
 
 
 class Mini:
-    def __init__(self, application, url, chat):
+    def __init__(self, application, url, chat=None):
         self.bot = application.bot_data["receipt_bot"]
         self.tg = application.bot
         self.url = url.rstrip("/")
         parsed = urlsplit(self.url)
-        if (chat >= 0 or parsed.scheme != "https" or not parsed.hostname or parsed.username
+        if ((chat is not None and chat >= 0) or parsed.scheme != "https" or not parsed.hostname or parsed.username
                 or self.url != "https://" + parsed.netloc):
             raise ValueError("Укажите группу и HTTPS-адрес без пути.")
-        self.chat = chat
-        self.title = "Группа"
+        self.legacy_chat = chat  # Only for receipt links from the single-group version.
+        self.titles = {}
         self.main = getattr(getattr(self.tg, "bot", None), "has_main_web_app", False) is True
         self.downloads = asyncio.Semaphore(2)
 
     def enabled(self, chat):
-        return chat == self.chat and chat in self.bot.allowed
+        return chat < 0 and chat in self.bot.allowed
+
+    def key(self, chat):
+        # This is an opaque route, never proof of access.
+        return hmac.digest(self.tg.token.encode(), f"collector-group-v1:{chat}".encode(), "sha256").hex()[:32]
+
+    def resolve(self, key):
+        if not re.fullmatch(r"[a-f0-9]{32}", key):
+            raise Denied
+        for chat in self.bot.allowed:
+            if self.enabled(chat) and hmac.compare_digest(self.key(chat), key):
+                return chat
+        raise Denied
+
+    def launch_chat(self, view):
+        if view in ("", "collector"):
+            return None
+        if re.fullmatch(r"group_[a-f0-9]{32}|receipt_[a-f0-9]{32}_[A-Za-z0-9_-]{16}", view):
+            return self.resolve(view.split("_", 2)[1])
+        if (re.fullmatch(r"receipt_[A-Za-z0-9_-]{16}", view) and self.legacy_chat is not None
+                and self.enabled(self.legacy_chat)):
+            return self.legacy_chat
+        raise Denied
 
     async def refresh_launch(self):
         # BotFather settings can change while the polling process is running.
@@ -68,37 +91,48 @@ class Mini:
         parameter = "startapp" if self.main else "start"
         return f"https://t.me/{self.tg.username}?{parameter}={view}"
 
-    def attach(self, draft):
-        draft.app_url = self.link("receipt_" + secrets.token_urlsafe(12))
+    def attach(self, draft, chat):
+        draft.app_url = self.link(f"receipt_{self.key(chat)}_{secrets.token_urlsafe(12)}")
 
-    def keyboard(self):
-        return InlineKeyboardMarkup([[InlineKeyboardButton("Открыть Collector", url=self.link("collector"))]])
+    def keyboard(self, chat):
+        button = InlineKeyboardButton("Открыть Collector", url=self.link("group_" + self.key(chat)))
+        return InlineKeyboardMarkup([[button]])
 
-    def check_access(self, version):
-        if not self.enabled(self.chat) or version != self.bot.access_version[self.chat]:
+    async def visible(self, uid):
+        """Check each membership before reading the title. Do not join groups on discovery."""
+        async def inspect(chat):
+            group = GroupRequest(self, chat, uid)
+            try:
+                await group.authorize()
+                await group.load_title(refresh=True)
+            except Denied:
+                return None
+            return group
+
+        chats = sorted(chat for chat in self.bot.allowed if self.enabled(chat))
+        visible = []
+        for i in range(0, len(chats), 5):
+            batch = await asyncio.gather(*(inspect(chat) for chat in chats[i:i + 5]))
+            visible.extend(group for group in batch if group)
+        # Another task may have run /disconnect while Telegram was answering.
+        visible = [group for group in visible if group.connected()]
+        if not visible:
             raise Denied
-
-    async def member(self, uid, version):
-        self.check_access(version)
-        try:
-            member = await self.tg.get_chat_member(chat_id=self.chat, user_id=uid)
-        except BadRequest:
-            raise Denied from None
-        self.check_access(version)
-        if (member.user.id != uid or member.user.is_bot or
-                not (member.status in ("creator", "administrator", "member") or
-                     (member.status == "restricted" and member.is_member))):
-            raise Denied
-        return member.user
+        return sorted(visible, key=lambda group: group.title.casefold())
 
     async def private_start(self, update, context):
-        if len(context.args) != 1 or not re.fullmatch(r"collector|receipt_[A-Za-z0-9_-]{16}", context.args[0]):
+        if len(context.args) != 1 or not re.fullmatch(r"collector|(?:group|receipt)_[A-Za-z0-9_-]{1,56}",
+                                                      context.args[0]):
             return
         user = update.effective_user
         if not user or user.is_bot or update.effective_chat.id != user.id:
             return
         try:
-            await self.member(user.id, self.bot.access_version[self.chat])
+            target = self.launch_chat(context.args[0])
+            if target is None:
+                await self.visible(user.id)
+            else:
+                await GroupRequest(self, target, user.id).authorize()
         except (Denied, TelegramError):
             await update.message.reply_text("Не удалось подтвердить участие в подключённой группе.")
         else:
@@ -129,49 +163,132 @@ class Mini:
             problem = Problem(500, "Ошибка сервера. Обновите данные перед повтором.")
         return web.json_response({"error": str(problem)}, status=problem.status)
 
+    @staticmethod
+    async def json_body(request):
+        if request.content_type != "application/json":
+            raise Problem(400, "Ожидается JSON.")
+        try:
+            raw = bytearray()
+            async for part in request.content.iter_chunked(8192):
+                if len(raw) + len(part) > MAX_JSON:
+                    raise Problem(413, "Слишком много данных в запросе.")
+                raw.extend(part)
+            data = json.loads(raw.decode("utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError
+            return data
+        except (ValueError, RecursionError):
+            raise Problem(400, "Проверьте данные запроса.") from None
+
     async def dispatch(self, request):
         if request.headers.get("Origin") != self.url or request.headers.get("Content-Encoding"):
             raise Denied
         uid, view = identity(request.headers.get("X-Telegram-Init-Data", ""), self.tg.token,
                              request.headers.get("X-Launch", ""))
-        version = self.bot.access_version[self.chat]
-        person = await self.member(uid, version)
-        self.bot.ledger.join(self.chat, uid, display_name(person))
-        if request.path == "/scan":
-            draft = await self.scan(request, uid, version)
-            async with self.bot.changes:
-                self.check_access(version)
-                focus, notice = await self.create(draft, version)
+        if len(request.headers.getall("X-Group", [])) > 1:
+            raise Denied
+        key = request.headers.get("X-Group")
+        data = {} if request.path == "/scan" else await self.json_body(request)
+        action = data.get("action") if request.path == "/api" else None
+        if action == "groups":
+            groups = await self.visible(uid)
+            return self.picker(uid, groups)
+        # A stale client must never submit a mutation to a default or last-used group.
+        if key is None and action != "state":
+            raise Denied
+        chat = self.resolve(key) if key is not None else self.launch_chat(view)
+        if chat is None:
+            groups = await self.visible(uid)
+            if len(groups) != 1:
+                return self.picker(uid, groups)
+            group = groups[0]
+            # The other membership checks may have taken time. Revalidate before returning data.
+            await group.authorize()
         else:
-            if request.content_type != "application/json":
-                raise Problem(400, "Ожидается JSON.")
-            try:
-                raw = bytearray()
-                async for part in request.content.iter_chunked(8192):
-                    if len(raw) + len(part) > MAX_JSON:
-                        raise Problem(413, "Слишком много данных в запросе.")
-                    raw.extend(part)
-                data = json.loads(raw.decode("utf-8"))
-                if not isinstance(data, dict):
-                    raise ValueError
-            except (ValueError, RecursionError):
-                raise Problem(400, "Проверьте данные запроса.") from None
-            self.check_access(version)
-            if request.path == "/photo":
-                return await self.photo(data.get("id"), version)
-            if data.get("action") == "state":
-                focus = next((mid for (chat, mid), d in self.bot.drafts.items()
-                              if chat == self.chat and view and d.app_url and d.app_url.endswith("=" + view)), None)
-                notice = None
-            else:
-                async with self.bot.changes:
-                    self.check_access(version)
-                    try:
-                        focus, notice = await self.change(uid, data, version)
-                    except ValueError as exc:
-                        raise Problem(400, str(exc)) from None
-        self.check_access(version)
-        result = mini_logic.state(self.bot, self.chat, uid, self.title, focus)
+            group = GroupRequest(self, chat, uid)
+            await group.authorize()
+            if request.path != "/photo":
+                await group.load_title()
+        return await group.respond(request, data, view if key is None else "")
+
+    def picker(self, uid, groups):
+        return web.json_response({"me": uid, "groups": [
+            {"key": self.key(group.chat), "title": group.title} for group in groups
+        ]})
+
+
+class GroupRequest:
+    """One user and one group per request. Never change the current chat on the shared bot."""
+
+    def __init__(self, mini, chat, uid):
+        self.mini, self.chat, self.uid = mini, chat, uid
+        self.tg, self.bot = mini.tg, mini.bot
+        self.version = self.bot.access_version[chat]
+
+    def connected(self):
+        return self.mini.enabled(self.chat) and self.version == self.bot.access_version[self.chat]
+
+    def check_access(self):
+        if not self.connected():
+            raise Denied
+
+    async def authorize(self):
+        self.check_access()
+        try:
+            member = await self.tg.get_chat_member(chat_id=self.chat, user_id=self.uid)
+        except (BadRequest, Forbidden):
+            raise Denied from None
+        self.check_access()
+        if (member.user.id != self.uid or member.user.is_bot or
+                not (member.status in ("creator", "administrator", "member") or
+                     (member.status == "restricted" and member.is_member))):
+            raise Denied
+        self.person = member.user
+
+    async def load_title(self, *, refresh=False):
+        self.check_access()
+        # Cache only the chat title, never the user's membership or the group list.
+        cached = self.mini.titles.get(self.chat)
+        if not refresh and cached and cached[0] == self.version and cached[1] > monotonic():
+            self.title = cached[2]
+            return
+        try:
+            group = await self.tg.get_chat(self.chat)
+        except (BadRequest, Forbidden):
+            raise Denied from None
+        self.check_access()
+        if group.id != self.chat or group.type not in ("group", "supergroup"):
+            raise Denied
+        self.title = group.title or "Группа"
+        self.mini.titles[self.chat] = (self.version, monotonic() + 60, self.title)
+
+    async def respond(self, request, data, view):
+        self.check_access()
+        self.bot.ledger.join(self.chat, self.uid, display_name(self.person))
+        if request.path == "/photo":
+            return await self.photo(data.get("id"))
+        if request.path == "/scan":
+            draft = await self.scan(request)
+            async with self.bot.changes:
+                await self.authorize()
+                focus, notice = await self.create(draft)
+        elif data.get("action") == "state":
+            focus = next((mid for (chat, mid), d in self.bot.drafts.items()
+                          if chat == self.chat and view and d.app_url and d.app_url.endswith("=" + view)), None)
+            notice = None
+        else:
+            queued = self.bot.changes.locked()
+            async with self.bot.changes:
+                if queued:
+                    await self.authorize()
+                self.check_access()
+                try:
+                    focus, notice = await self.change(data)
+                except ValueError as exc:
+                    raise Problem(400, str(exc)) from None
+        self.check_access()
+        result = mini_logic.state(self.bot, self.chat, self.uid, self.title, focus)
+        result["groupKey"] = self.mini.key(self.chat)
         if notice:
             result["notice"] = notice
         return web.json_response(result)
@@ -182,18 +299,18 @@ class Mini:
             raise Problem(409, STALE)
         return draft
 
-    async def photo(self, mid, version):
+    async def photo(self, mid):
         draft = self.active(mid)
         data = draft.photo_data
         if not data and draft.photo_file_id:
-            if self.downloads.locked():
+            if self.mini.downloads.locked():
                 raise Problem(429, "Попробуйте открыть фото чуть позже.")
-            async with self.downloads:
+            async with self.mini.downloads:
                 media = await self.tg.get_file(draft.photo_file_id)
                 if (media.file_size or 0) > MAX_PHOTO:
                     raise Problem(413, "Фото больше 10 МБ.")
                 data = bytes(await media.download_as_bytearray())
-                self.check_access(version)
+                await self.authorize()
                 if self.active(mid) is not draft:
                     raise Problem(409, STALE)
         mime = image_type(data) if data else None
@@ -201,7 +318,7 @@ class Mini:
             raise Problem(404, "Оригинал фото недоступен.")
         return web.Response(body=data, content_type=mime, headers={"Cache-Control": "no-store"})
 
-    async def scan(self, request, uid, version):
+    async def scan(self, request):
         if self.bot.lock.locked():
             raise Problem(429, BUSY)
         async with self.bot.lock:
@@ -210,17 +327,15 @@ class Mini:
                 raise Problem(413, "Фото больше 10 МБ.")
             if image_type(raw) != request.content_type:
                 raise Problem(400, "Нужно фото JPEG, PNG или WebP.")
-            self.check_access(version)
+            self.check_access()
             try:
                 receipt = await asyncio.to_thread(self.bot.scan, raw)
             except Exception:
                 raise Problem(422, "Не удалось прочитать фото. Попробуйте более чёткий снимок.") from None
-        # The group may have been disconnected or the sender may have left during OCR.
-        await self.member(uid, version)
         token = hashlib.sha256(receipt.receipt_id.encode() if receipt.receipt_id else raw).hexdigest()
-        return Draft(uid, token, receipt, photo_data=raw)
+        return Draft(self.uid, token, receipt, photo_data=raw)
 
-    async def create(self, draft, version):
+    async def create(self, draft):
         chat, ledger = self.chat, self.bot.ledger
         if ledger.db.execute("SELECT 1 FROM events WHERE chat=? AND token=?", (chat, draft.token)).fetchone():
             raise Problem(409, "Этот расчёт уже учтён. Проверьте историю.")
@@ -230,21 +345,22 @@ class Mini:
         if draft.photo_data and sum(len(d.photo_data or b"") for d in self.bot.drafts.values()) + len(
                 draft.photo_data) > 3 * MAX_PHOTO:
             raise Problem(429, "Завершите открытые чеки или пришлите фото в группу с подписью /check.")
-        self.attach(draft)
+        self.mini.attach(draft, chat)
         text, keyboard = draft.preview(self.bot.names(chat))
         sent = await send_text(self.tg.send_message, text, chat_id=chat, reply_markup=keyboard)
-        self.check_access(version)
+        self.check_access()
         mid = sent.message_id
         self.bot.drafts[chat, mid] = draft
         await track_bill(ledger, self.tg, chat, sent, draft.owner, "expense" if draft.expense_name else "check",
                          mid, draft=True, lifetime=DRAFT_TTL)
         return mid, None
 
-    async def change(self, uid, data, version):
+    async def change(self, data):
+        uid = self.uid
         action, chat, ledger = data.get("action"), self.chat, self.bot.ledger
         if action in ("expense", "manual"):
             draft = mini_logic.create_draft(chat, uid, self.bot.names(chat), data)
-            return await self.create(draft, version)
+            return await self.create(draft)
         if action == "settle":
             debtor, current = data.get("from"), data.get("version")
             if type(debtor) is not int or type(current) is not int or not ledger.settle(chat, debtor, uid, current):
@@ -272,7 +388,7 @@ class Mini:
             text, keyboard = draft.preview(self.bot.names(chat))
             messages = [text]
         # A Telegram outage after a ledger commit must never trigger a second charge.
-        self.check_access(version)
+        self.check_access()
         edit = partial(self.tg.edit_message_text, chat_id=chat, message_id=mid)
         try:
             await send_text(edit, messages[0], reply_markup=keyboard)
@@ -284,11 +400,8 @@ class Mini:
         return None if closing else mid, notice
 
 
-async def start_mini(application, url, chat):
+async def start_mini(application, url, chat=None):
     mini = Mini(application, url, chat)
-    if mini.enabled(chat):
-        with suppress(TelegramError):
-            mini.title = (await mini.tg.get_chat(chat)).title or mini.title
     runner = web.AppRunner(mini.web_app(), access_log=None, auto_decompress=False, shutdown_timeout=120)
     await runner.setup()
     await web.TCPSite(runner, "127.0.0.1", 8891).start()

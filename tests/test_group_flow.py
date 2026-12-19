@@ -162,20 +162,34 @@ class GroupFlowTest(IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.app.post_stop, self.app)
         await message(sender=FRIEND, text="/app@split_test_bot")
         button = api.last["reply_markup"]["inline_keyboard"][0][0]
-        self.assertEqual(button["url"], "https://t.me/split_test_bot?start=collector")
+        mini = self.app.bot_data["receipt_bot"].mini
+        view = "group_" + mini.key(CHAT["id"])
+        self.assertEqual(button["url"], "https://t.me/split_test_bot?start=" + view)
         friend = ChatMemberMember(User(**FRIEND))
         with patch.object(ExtBot, "get_chat_member", AsyncMock(return_value=friend)):
-            await message(sender=FRIEND, chat={"type": "private", "id": FRIEND["id"]}, text="/start collector")
+            await message(sender=FRIEND, chat={"type": "private", "id": FRIEND["id"]}, text="/start " + view)
         button = api.last["reply_markup"]["inline_keyboard"][0][0]
-        self.assertEqual(button["web_app"]["url"], "https://example.org/?launch=collector")
+        self.assertEqual(button["web_app"]["url"], "https://example.org/?launch=" + view)
         with patch.dict(BOT, has_main_web_app=True):
             await message(text="/app")
         self.assertEqual(api.last["reply_markup"]["inline_keyboard"][0][0]["url"],
-                         "https://t.me/split_test_bot?startapp=collector")
+                         "https://t.me/split_test_bot?startapp=" + view)
         await message(text="/expense 150 Такси")
         url = api.last["reply_markup"]["inline_keyboard"][0][0]["url"]
-        self.assertTrue(url.startswith("https://t.me/split_test_bot?startapp=receipt_"))
+        self.assertTrue(url.startswith("https://t.me/split_test_bot?startapp=receipt_" + mini.key(CHAT["id"]) + "_"))
+        self.assertLessEqual(len(url.split("=")[-1]), 64)
         self.assertEqual(db.debts(CHAT["id"]), [])
+        # A second chat can be connected while the same polling process is running.
+        with patch.dict(CHAT, id=-81, title="Поездка"), patch.dict(BOT, has_main_web_app=True):
+            await message(text="/connect")
+            self.assertIn("/app@split_test_bot", api.last["text"])
+            await message(text="/app@split_test_bot")
+            other = api.last["reply_markup"]["inline_keyboard"][0][0]["url"]
+            self.assertEqual(other, "https://t.me/split_test_bot?startapp=group_" + mini.key(-81))
+            self.assertNotIn(view, other)
+            await message(text="/disconnect")
+            self.assertFalse(mini.enabled(-81))
+        self.assertTrue(mini.enabled(CHAT["id"]))
 
     async def test_latest_reply_per_command_shared_by_group_members(self):
         api, db, _, message, _ = await self.connected_group()
