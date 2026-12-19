@@ -60,6 +60,31 @@ class ReplyTest(IsolatedAsyncioTestCase):
         await self.send(14)
         self.bot.delete_messages.assert_awaited_with(chat_id=-22, message_ids=[13])
 
+    async def test_expense_prompt_expires_and_is_single_use_even_when_deletion_fails(self):
+        async def send(mid, **kwargs):
+            await track_bill(self.db, self.bot, -22, self.msg, 7, "expense", mid, **kwargs)
+
+        with patch("receiptbot.ledger.time", return_value=2000):
+            await send(70, expense_prompt=True)
+            self.db.db.close()
+            self.db = Ledger(self.path)
+            self.addCleanup(self.db.db.close)
+            valid = self.db.accepts_expense_reply
+            self.assertTrue(valid(11, -22, 0, 7, 70))
+            self.assertFalse(valid(12, -22, 0, 7, 70))
+            self.assertFalse(valid(11, -23, 0, 7, 70))
+            self.bot.delete_messages.side_effect = TelegramError("timeout")
+            await send(71, expense_prompt=True)
+            self.assertFalse(valid(11, -22, 0, 7, 70))
+            await send(72, draft=True, replaces=69)
+            self.assertTrue(valid(11, -22, 0, 7, 71))
+            await send(73, draft=True)
+            self.assertFalse(valid(11, -22, 0, 7, 71))
+            self.assertFalse(valid(11, -22, 0, 7, 73))
+            await send(74, expense_prompt=True)
+        with patch("receiptbot.ledger.time", return_value=2000 + NOTICE_TTL):
+            self.assertFalse(valid(11, -22, 0, 7, 74))
+
     async def test_expired_replies_skipped_and_telegram_batch_limit_respected(self):
         await self.send(9)
         with self.db.db:

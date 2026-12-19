@@ -33,6 +33,7 @@ class OfflineTelegram(BaseRequest):
         self.requests = []
         self.replies = []
         self.deleted = []
+        self.can_delete = False
 
     async def shutdown(self):
         pass
@@ -45,6 +46,12 @@ class OfflineTelegram(BaseRequest):
         if endpoint == "getChatMember":
             assert request_data.parameters["user_id"] == BOT["id"]
             result = dict(status="member", user=BOT)
+            if self.can_delete:
+                result.update(status="administrator", can_be_edited=False, is_anonymous=False,
+                              can_manage_chat=True, can_delete_messages=True, can_manage_video_chats=False,
+                              can_restrict_members=False, can_promote_members=False, can_change_info=False,
+                              can_invite_users=False, can_post_stories=False, can_edit_stories=False,
+                              can_delete_stories=False)
         elif endpoint in ("deleteMessage", "deleteMessages"):
             p = request_data.parameters
             assert p["chat_id"] == CHAT["id"]
@@ -53,6 +60,8 @@ class OfflineTelegram(BaseRequest):
         elif endpoint in ("sendMessage", "editMessageText"):
             p = request_data.parameters
             assert p["chat_id"] == CHAT["id"]
+            if endpoint == "sendMessage":
+                self.last_send = p
             self.last = {"message_id": p.get("message_id") or next(self.ids), "date": 1,
                          "chat": CHAT, "from": BOT, "text": p["text"]}
             if p.get("message_thread_id"):
@@ -74,6 +83,13 @@ class OfflineTelegram(BaseRequest):
 
 
 class GroupFlowTest(IsolatedAsyncioTestCase):
+    def assert_expense_prompt(self, api, source):
+        markup = api.last_send.get("reply_markup", {})
+        self.assertTrue(markup.get("force_reply"))
+        self.assertTrue(markup.get("selective"))
+        self.assertEqual(api.last_send["reply_parameters"]["message_id"], source)
+        self.assertNotIn("#деньги", api.last["text"])
+
     def assert_people(self, api, *expected):
         buttons = api.last["reply_markup"]["inline_keyboard"]
         persons = [b["text"] for row in buttons for b in row if b["callback_data"].startswith("person:")]
@@ -117,6 +133,7 @@ class GroupFlowTest(IsolatedAsyncioTestCase):
                 msg["entities"] = [dict(type="bot_command", offset=0, length=len(command))]
             kind = "edited_message" if edited else "message"
             await app.process_update(Update.de_json({"update_id": n, kind: msg}, client))
+            return n
 
         async def press(user, action, arg=0):
             n = next(ids)
@@ -178,6 +195,112 @@ class GroupFlowTest(IsolatedAsyncioTestCase):
         self.assertEqual(api.deleted, [cancelled])
         await message(text="/expense 700 Обед")
         self.assertEqual(api.deleted, [cancelled])
+
+    async def test_menu_expense_reply_starts_vote_only_for_author_in_same_topic_once(self):
+        api, db, _, message, press = await self.connected_group()
+        topic = dict(is_topic_message=True, message_thread_id=42)
+        command = await message(text="/expense@split_test_bot", **topic)
+        self.assert_expense_prompt(api, command)
+        prompt = api.last
+        answer = dict(text="1 200,50 Такси", reply_to_message=prompt)
+        await message(text=answer["text"], **topic)
+        await message(sender=FRIEND, **answer, **topic)
+        await message(is_topic_message=True, message_thread_id=43, **answer)
+        self.assertIs(api.last, prompt)
+        self.assertEqual(api.deleted, [])
+
+        await message(**answer, **topic)
+        draft = api.last
+        self.assertEqual(draft["message_thread_id"], 42)
+        self.assertIn("1 200,50", draft["text"])
+        self.assertIn("#деньги", draft["text"])
+        self.assert_mentions(api, OWNER, label="Такси")
+        self.assert_people(api, "✓ Маша", "○ Лёша")
+        self.assertEqual(api.deleted, [prompt["message_id"]])
+        await message(**answer, **topic)
+        self.assertIs(api.last, draft)
+        await press(FRIEND, "participate")
+        await press(OWNER, "review")
+        self.assertEqual(db.version(CHAT["id"]), 0)
+        await press(OWNER, "save")
+        self.assertEqual(db.debts(CHAT["id"]), [(FRIEND["id"], OWNER["id"], 60025)])
+        self.assertEqual(api.deleted, [prompt["message_id"]])
+
+    async def test_admin_removes_only_the_accepted_input_after_publishing_the_debt(self):
+        api, db, _, message, press = await self.connected_group()
+        api.can_delete = True
+        command = await message(text="/expense")
+        prompt = api.last
+        self.assertEqual(api.deleted, [command])
+        await message(sender=FRIEND, text="1000 Мой расход", reply_to_message=prompt)
+        answer = await message(text="1 200 Такси", reply_to_message=prompt)
+        await press(FRIEND, "participate")
+        await press(OWNER, "review")
+        await press(FRIEND, "save")
+        self.assertEqual(api.deleted, [command, prompt["message_id"]])
+        self.assertEqual(db.version(CHAT["id"]), 0)
+        await press(OWNER, "save")
+        self.assertIn("Расход учтён", api.last["text"])
+        self.assertIn("Такси", api.last["text"])
+        self.assertEqual(db.debts(CHAT["id"]), [(FRIEND["id"], OWNER["id"], 60000)])
+        self.assertEqual(api.deleted, [command, prompt["message_id"], answer])
+        self.assertEqual(api.requests[-3:], ["editMessageText", "getChatMember", "deleteMessage"])
+
+    async def test_cancel_does_not_remove_the_expense_answer(self):
+        api, db, _, message, press = await self.connected_group()
+        api.can_delete = True
+        await message(text="/balance")
+        await press(FRIEND, "expense")
+        answer = await message(sender=FRIEND, text="600 Метро", reply_to_message=api.last)
+        await press(FRIEND, "cancel")
+        self.assertNotIn(answer, api.deleted)
+        self.assertEqual(db.version(CHAT["id"]), 0)
+
+    async def test_expense_invalid_reply_offers_a_new_prompt(self):
+        api, db, _, message, _ = await self.connected_group()
+        command = await message(text="/expense")
+        self.assert_expense_prompt(api, command)
+        first = api.last
+        invalid = await message(text="0 Такси", reply_to_message=first)
+        self.assert_expense_prompt(api, invalid)
+        retry = api.last
+        self.assertEqual(api.deleted, [first["message_id"]])
+        await message(text="600 Такси", reply_to_message=first)
+        self.assertIs(api.last, retry)
+        await message(text="600 Такси", reply_to_message=retry)
+        self.assertIn("600,00", api.last["text"])
+        self.assertIn("#деньги", api.last["text"])
+        self.assertEqual(api.deleted, [first["message_id"], retry["message_id"]])
+        self.assertEqual(db.version(CHAT["id"]), 0)
+
+    async def test_reconnect_does_not_restore_stale_expense_prompt(self):
+        api, _, _, message, _ = await self.connected_group()
+        await message(text="/expense")
+        previous = api.last
+        await message(text="/disconnect")
+        await message(text="/connect")
+        connected = api.last
+        await message(text="400 Чай", reply_to_message=previous)
+        self.assertIs(api.last, connected)
+
+    async def test_add_expense_button_targets_the_clicker_in_the_same_topic(self):
+        api, db, _, message, press = await self.connected_group()
+        topic = dict(is_topic_message=True, message_thread_id=42)
+        for command in ("/balance", "/help"):
+            await message(text=command, **topic)
+            await press(FRIEND, "expense")
+            prompt = api.last
+            self.assertTrue(api.last_send["reply_markup"]["force_reply"])
+            self.assertTrue(api.last_send["reply_markup"]["selective"])
+            self.assert_mentions(api, FRIEND)
+            self.assertEqual(prompt["message_thread_id"], 42)
+            await message(text="800 Вода", reply_to_message=prompt, **topic)
+            self.assertIs(api.last, prompt)
+            await message(sender=FRIEND, text="800 Вода", reply_to_message=prompt, **topic)
+            self.assertIn("Вода", api.last["text"])
+            self.assert_mentions(api, FRIEND)
+            self.assertIn(prompt["message_id"], api.deleted)
+        self.assertEqual(db.version(CHAT["id"]), 0)
 
     async def test_money_messages_are_tagged_and_survive_other_commands(self):
         api, _, _, message, _ = await self.connected_group()

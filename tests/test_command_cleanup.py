@@ -53,11 +53,10 @@ class CommandCleanupTest(IsolatedAsyncioTestCase):
         self.assertIn((-77, 500), self.processor.drafts)
         self.bot.delete_message.assert_awaited_once_with(chat_id=-77, message_id=15)
 
-    async def test_alternate_spelling_shares_the_expense_prompt(self):
+    async def test_misspelled_command_is_ignored(self):
         await self.command("/expanse")
-        await self.command("/expense 500", message_id=16)
-        self.bot.delete_messages.assert_awaited_once_with(chat_id=-77, message_ids=[500])
-        self.assertIn((-77, 501), self.processor.drafts)
+        self.bot.send_message.assert_not_awaited()
+        self.bot.delete_message.assert_not_awaited()
 
     async def test_supergroup_needs_explicit_permission_basic_group_needs_admin(self):
         self.member.can_delete_messages = False

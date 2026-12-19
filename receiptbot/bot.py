@@ -21,7 +21,7 @@ from .amounts import parse_amount, parse_expense
 from .ledger import Ledger, split
 from .mentions import compose, mention, send_text
 from .replies import (
-    DRAFT_TTL, PHOTO_PROMPT_TTL, delete_bills, delete_user_command, money_text, reply_to_command,
+    DRAFT_TTL, PHOTO_PROMPT_TTL, delete_bills, delete_group_input, delete_user_command, money_text, reply_to_command,
     topic_id, track_bill,
 )
 from .types import Item, Receipt, money
@@ -31,7 +31,7 @@ ROSTER_NOTICE = ("Для списка участников я запоминаю
                  "когда получаю обычное сообщение в группе. Переписку не сохраняю.")
 HELP = """Как разделить расходы в группе
 
-/expense 1200 Такси — разделить сумму без чека. Автор команды оплатил расход. Отметьте участников кнопками.
+/expense — ответьте боту суммой и назначением или напишите сразу /expense 1200 Такси. Автор команды оплатил расход. Отметьте участников кнопками.
 /check — отправить фото чека в ответ. Каждый отмечает свои блюда. Общее блюдо делится между теми, кто его выбрал.
 
 Плательщик нажимает «Подвести итог» и проверяет суммы. Долги изменятся только после подтверждения.
@@ -76,6 +76,7 @@ class Draft:
     private: bool = False
     rating: int | None = None
     expense_name: str | None = None
+    expense_reply_id: int | None = None
 
     def __post_init__(self):
         self.items = list(self.receipt.items)
@@ -403,25 +404,57 @@ class Bot:
         text, keyboard = draft.private_preview() if private else draft.preview(self.names(chat))
         await send_text(status.edit_text, text, reply_markup=keyboard)
 
-    async def expense(self, msg, user, args, track):
+    @staticmethod
+    def expense_button():
+        return InlineKeyboardMarkup([[button("＋ Добавить расход", "expense:0:0")]])
+
+    async def ask_expense(self, msg, user, track, *, from_button=False, error=None):
+        text = error or "Укажи сумму и назначение расхода. Например, 1 200,50 Такси до дома"
+        text += "\n\nОтветь на это сообщение в течение 2 минут."
+        # A button has no user message to quote, and the original command can be deleted.
+        username = getattr(user, "username", None)
+        name = f"@{username}" if username else mention(user.id, {user.id: display_name(user)})
+        text = compose(name, "\n", text)
+        prompt = await send_text(msg.reply_text, text, do_quote=not from_button,
+                                 reply_markup=ForceReply(selective=True,
+                                                         input_field_placeholder="1 200,50 Такси до дома"))
+        await track(prompt.message_id, expense_prompt=True)
+
+    async def expense_reply(self, update, context):
+        msg, user, chat = update.message, update.effective_user, update.effective_chat.id
+        reply = msg.reply_to_message
+        if (not self.accept(update) or msg.sender_chat or not reply or not reply.from_user
+                or reply.from_user.id != context.bot.id or msg.text.lstrip().startswith("/")):
+            return
+        if not self.ledger.accepts_expense_reply(context.bot.id, chat, topic_id(msg) or 0, user.id,
+                                                reply.message_id):
+            return
+        track = partial(track_bill, self.ledger, context.bot, chat, msg, user.id, "expense")
+        await self.expense(msg, user, msg.text.split(), track, from_reply=True)
+
+    async def expense(self, msg, user, args, track, *, from_reply=False):
+        error = None
         if msg.chat.type not in ("group", "supergroup"):
             error = "Отправь команду в подключённой группе, например /expense 1200 Такси."
         elif msg.sender_chat:
             error = "Отправь команду от своего имени, чтобы я знал, кто заплатил."
-        else:
-            try:
-                amount, name = parse_expense(args)
-                error = None
-            except ValueError as exc:
-                error = str(exc)
         if error:
             notice = await msg.reply_text(error)
             await track(notice.message_id)
             return
+        if not args:
+            await self.ask_expense(msg, user, track)
+            return
+        try:
+            amount, name = parse_expense(args, for_reply=True)
+        except ValueError as exc:
+            await self.ask_expense(msg, user, track, error=str(exc))
+            return
         chat = msg.chat.id
         # A redelivered command is the same expense. Two identical taxi rides are not.
         token = f"expense:{msg.message_id}"
-        draft = Draft(user.id, token, Receipt([], amount), expense_name=name)
+        draft = Draft(user.id, token, Receipt([], amount), expense_name=name,
+                      expense_reply_id=msg.message_id if from_reply else None)
         self.ledger.join(chat, user.id, display_name(user))
         text, keyboard = draft.preview(self.names(chat))
         sent = await send_text(msg.reply_text, text, reply_markup=keyboard)
@@ -436,8 +469,6 @@ class Bot:
     async def handle_command(self, update, context):
         msg, chat, user = update.message, update.effective_chat.id, update.effective_user
         command = msg.text.split()[0].split("@")[0][1:].lower()
-        if command == "expanse":
-            command = "expense"
         respond = partial(reply_to_command, self.ledger, update, context, command)
         if command == "id":
             await respond(str(chat))
@@ -471,7 +502,7 @@ class Bot:
                                           reply_markup=ForceReply(selective=True))
             await track(prompt.message_id, lifetime=PHOTO_PROMPT_TTL)
         elif command == "balance":
-            await respond(*self.balance_messages(chat))
+            await respond(*self.balance_messages(chat), reply_markup=self.expense_button())
         elif command == "paid":
             version = self.ledger.version(chat)
             names = self.names(chat)
@@ -512,8 +543,10 @@ class Bot:
             if self.group_sharing and msg.chat.type == "private":
                 await respond(PRIVATE_HELP + "\n\nПосле проверки нажми «Разделить с друзьями».",
                               reply_markup=InlineKeyboardMarkup([[self.connect_button(context)]]))
+            elif msg.chat.type == "private":
+                await respond(PRIVATE_HELP)
             else:
-                await respond(PRIVATE_HELP if msg.chat.type == "private" else HELP)
+                await respond(HELP, reply_markup=self.expense_button())
 
     @staticmethod
     def connect_button(context):
@@ -616,6 +649,14 @@ class Bot:
         action, rev, value, recipient = fields.groups()
         arg = int(value)
         draft = self.drafts.get(key)
+        if query.data == "expense:0:0" and not draft and update.effective_chat.type in ("group", "supergroup"):
+            if not query.message.is_accessible:
+                await query.answer("Открой /balance заново.")
+                return
+            await query.answer()
+            track = partial(track_bill, self.ledger, context.bot, chat, query.message, user, "expense")
+            await self.ask_expense(query.message, update.effective_user, track, from_button=True)
+            return
         if action == "paid":
             if (getattr(update.effective_chat, "type", None) == "private" or draft
                     or recipient != str(user) or not self.ledger.settle(chat, arg, user, int(rev))):
@@ -694,6 +735,8 @@ class Bot:
                     messages = [money_text(compose(*lines[i:i + RESULT_PAGE], sep="\n"))
                                 for i in range(0, len(lines), RESULT_PAGE)]
                     await self.publish_result(query, context, key, messages)
+                    if draft.expense_reply_id is not None:
+                        await delete_group_input(context.bot, update.effective_chat, draft.expense_reply_id)
                     return
                 else:
                     notice = f"Этот {kind.lower()} уже учтён."
@@ -754,11 +797,13 @@ def build_app(token: str, ledger: Ledger, allowed: set[int], *, client=None, gro
     app = builder.build()
     bot = Bot(ledger, allowed, group_sharing=group_sharing)
     app.bot_data["receipt_bot"] = bot
-    commands = ["start", "help", "check", "expense", "expanse", "join", "balance", "paid",
+    commands = ["start", "help", "check", "expense", "join", "balance", "paid",
                 "total", "item", "remind", "id", "stats"]
     normal = filters.UpdateType.MESSAGE
     app.add_handler(CommandHandler(commands, bot.command, filters=normal))
     app.add_handler(CallbackQueryHandler(bot.callback))
+    expense_reply = normal & filters.ChatType.GROUPS & filters.REPLY & filters.TEXT & ~filters.COMMAND
+    app.add_handler(MessageHandler(expense_reply, bot.expense_reply))
     # Keep handling commands while the background OCR worker serializes scans.
     app.add_handler(MessageHandler(normal & (filters.PHOTO | filters.Document.IMAGE), bot.photo, block=False))
     # A separate handler group also sees ordinary photos ignored by the scanner.

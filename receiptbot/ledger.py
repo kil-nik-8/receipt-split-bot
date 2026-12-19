@@ -46,9 +46,15 @@ class Ledger:
                 command TEXT, draft INTEGER, created INTEGER, expires INTEGER,
                 PRIMARY KEY(bot, chat, message)
             );
+            CREATE TABLE IF NOT EXISTS expense_prompts (
+                bot INTEGER, chat INTEGER, topic INTEGER, author INTEGER, message INTEGER,
+                PRIMARY KEY(bot, chat, topic, author),
+                FOREIGN KEY(bot,chat,message) REFERENCES temporary_bills(bot,chat,message) ON DELETE CASCADE
+            );
         """)
 
-    def track_bill(self, bot, chat, message, topic, author, command, *, lifetime, draft=False):
+    def track_bill(self, bot, chat, message, topic, author, command, *, lifetime, draft=False,
+                   expense_prompt=False, replaces=None):
         """Only temporary bot messages go here. Another person's prompt is independent."""
         now = int(time())
         with self.db:
@@ -57,13 +63,32 @@ class Ledger:
                 "ON CONFLICT(bot,chat,message) DO UPDATE SET draft=excluded.draft, expires=excluded.expires",
                 (bot, chat, message, topic, author, command, draft, now, now + lifetime)
             )
+            # Retire the prompt even if Telegram can't delete the old message.
+            if expense_prompt:
+                self.db.execute("INSERT OR REPLACE INTO expense_prompts VALUES(?,?,?,?,?)",
+                                (bot, chat, topic, author, message))
+            elif command == "expense" and draft and replaces is None:
+                self.db.execute("DELETE FROM expense_prompts WHERE bot=? AND chat=? AND topic=? AND author=?",
+                                (bot, chat, topic, author))
             # A late OCR result or cancellation must not clear a newer prompt.
             rows = self.db.execute(
                 "SELECT message FROM temporary_bills WHERE bot=? AND chat=? AND topic=? AND author=? "
                 "AND command=? AND draft=0 AND message<? AND created>? ORDER BY message",
                 (bot, chat, topic, author, command, message, now - 48 * 3600)
             )
-            return [mid for mid, in rows]
+            # Replacing an uneditable draft must not affect a newer prompt in the same topic.
+            return [mid for mid, in rows if replaces is None or mid == replaces]
+
+    def accepts_expense_reply(self, bot, chat, topic, author, message):
+        return self.db.execute(
+            "SELECT 1 FROM expense_prompts p JOIN temporary_bills t USING(bot,chat,message) "
+            "WHERE p.bot=? AND p.chat=? AND p.topic=? AND p.author=? AND p.message=? AND t.expires>?",
+            (bot, chat, topic, author, message, int(time()))
+        ).fetchone() is not None
+
+    def discard_expense_prompts(self, bot, chat):
+        with self.db:
+            self.db.execute("DELETE FROM expense_prompts WHERE bot=? AND chat=?", (bot, chat))
 
     def due_bills(self, bot):
         now = int(time())

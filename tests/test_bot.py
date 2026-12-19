@@ -292,8 +292,9 @@ class TestBot(unittest.IsolatedAsyncioTestCase):
         self.update.effective_chat.id = -10
         for invalid in ("", "0", "-100", "3 20 Такси"):
             reply = await self.expense(args=invalid)
-            self.assertIn("/expense", reply.args[0])
-            self.assertNotIn("reply_markup", reply.kwargs)
+            self.assertIn("Ответь на это сообщение", reply.args[0])
+            self.assertTrue(reply.kwargs["reply_markup"].selective)
+            self.assertNotIn("/expense", reply.args[0])
         self.assertNotIn(42, self.db.members(-10))
         self.msg.chat.type = "private"
         self.update.effective_chat.id = 42

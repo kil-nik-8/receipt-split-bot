@@ -29,13 +29,20 @@ async def delete_user_command(update, context):
     _, addressed, target = msg.text.split()[0].partition("@")
     if addressed and target.casefold() != bot.username.casefold():
         return
+    await delete_group_input(bot, chat, msg.message_id)
+
+
+async def delete_group_input(bot, chat, message_id):
+    """Only for handled commands and the exact answer behind a published expense."""
+    if chat.type not in ("group", "supergroup") or not message_id:
+        return
     try:
         member = await bot.get_chat_member(chat_id=chat.id, user_id=bot.id)
         if member.status == "administrator" and (chat.type == "group" or member.can_delete_messages):
-            await bot.delete_message(chat_id=chat.id, message_id=msg.message_id)
+            await bot.delete_message(chat_id=chat.id, message_id=message_id)
     except TelegramError as exc:
-        # Never retry deletion of a participant's message or repeat their command.
-        logging.info("Could not remove text command (%s)", type(exc).__name__)
+        # A failed cleanup must never cause a second charge.
+        logging.info("Could not remove group input (%s)", type(exc).__name__)
 
 
 async def delete_bills(ledger, bot, chat, messages):
@@ -50,14 +57,11 @@ async def delete_bills(ledger, bot, chat, messages):
 
 
 async def track_bill(ledger, bot, chat, source, author, command, message, *,
-                     lifetime=NOTICE_TTL, draft=False, replaces=None):
+                     lifetime=NOTICE_TTL, draft=False, replaces=None, expense_prompt=False):
     if not isinstance(message, int) or message <= 0:
         return
     previous = ledger.track_bill(bot.id, chat, message, topic_id(source) or 0, author, command,
-                                 lifetime=lifetime, draft=draft)
-    if replaces is not None:
-        # A failed edit can produce a new message after another /check has already started.
-        previous = [mid for mid in previous if mid == replaces]
+                                 lifetime=lifetime, draft=draft, expense_prompt=expense_prompt, replaces=replaces)
     await delete_bills(ledger, bot, chat, previous)
 
 
@@ -67,8 +71,11 @@ async def reply_to_command(ledger, update, context, command, *texts, **options):
     scope = bot.id, chat, topic_id(msg) or 0, command
     ids = []
     try:
-        for text in texts:
-            sent = await send_text(msg.reply_text, text, **options)
+        for index, text in enumerate(texts):
+            page_options = dict(options)
+            if index < len(texts) - 1:
+                page_options.pop("reply_markup", None)
+            sent = await send_text(msg.reply_text, text, **page_options)
             if isinstance(sent.message_id, int) and sent.message_id > 0:
                 ids.append(sent.message_id)
     except TelegramError:

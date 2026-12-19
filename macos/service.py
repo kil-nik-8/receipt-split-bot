@@ -119,6 +119,7 @@ def add_pairing(app, allowed, expected, *, expected_id=None):
             allowed.discard(chat.id)
             if hasattr(app, "bot_data") and "receipt_bot" in app.bot_data:
                 app.bot_data["receipt_bot"].forget_chat(chat.id)
+                app.bot_data["receipt_bot"].ledger.discard_expense_prompts(bot.id, chat.id)
         else:
             groups.add(chat.id)
         try:

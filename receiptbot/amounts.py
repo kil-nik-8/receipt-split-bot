@@ -9,9 +9,10 @@ def parse_amount(value: str) -> int:
     return int(rub) * 100 + int(kop.ljust(2, "0"))
 
 
-def parse_expense(args: list[str]) -> tuple[int, str]:
+def parse_expense(args: list[str], *, for_reply=False) -> tuple[int, str]:
     """Read an amount first, then an optional one-line expense description."""
-    example = "Например, /expense 1200,50 Такси до дома"
+    prefix = "" if for_reply else "/expense "
+    example = f"Например, {prefix}1200,50 Такси до дома"
     text = " ".join(" ".join(args).split())
     match = re.fullmatch(
         r"((?:[0-9]{1,3}(?: [0-9]{3}){1,2}|[0-9]+)(?:[.,][0-9]{1,2})?)"
@@ -26,7 +27,7 @@ def parse_expense(args: list[str]) -> tuple[int, str]:
         raise ValueError("Укажи знак ₽ один раз. " + example)
     if not currency and re.match(r"[0-9.,]", label):
         raise ValueError("Проверь пробелы в сумме. Если название начинается с цифры, "
-                         "отдели его знаком ₽. Например, /expense 1200 ₽ 2 поездки")
+                         f"отдели его знаком ₽. Например, {prefix}1200 ₽ 2 поездки")
     try:
         amount = parse_amount(value.replace(" ", ""))
     except ValueError:
