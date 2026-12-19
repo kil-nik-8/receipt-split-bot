@@ -56,3 +56,27 @@ systemctl show receipt-split-bot.service -p MemoryCurrent -p MemoryPeak -p NRest
 Для восстановления остановите бота и таймер, дождитесь завершения текущего резервного копирования. Сохраните текущий каталог данных. Распакуйте проверенную копию в отдельный пустой каталог, проверьте `PRAGMA integrity_check` и `PRAGMA foreign_key_check`, права доступа и привязки. Замените каталог данных целиком, чтобы исключить старые файлы WAL. Запустите службу и таймер, проверьте статус.
 
 Для возврата на Mac отключите автозапуск бота на сервере и остановите его. Если на сервере уже появились изменения, сначала перенесите актуальные данные обратно. Только после этого включите локальную службу. Одновременно получать обновления Telegram может один экземпляр.
+
+## Collector в Telegram
+
+Дополнительный интерфейс обслуживает одну подключённую группу. Права проверяются по [подписи Telegram](https://core.telegram.org/bots/webapps#validating-data-received-via-the-mini-app) и через [getChatMember](https://core.telegram.org/bots/api#getchatmember) при каждом запросе. Боту нужны права администратора в этой группе. Через час с момента запуска приложение нужно открыть заново. Источник идентификатора группы — конфигурация службы. Команда `/disconnect` закрывает доступ. Статические файлы публичны и не содержат данных группы.
+
+1. Добавьте в каталог приложения `miniapp/` из той же версии, что и `receiptbot/`. Установите `deploy/requirements-web.txt` в окружение службы. Для изолированной установки через `pip install --target` добавьте каталог пакетов в начало `PYTHONPATH` службы, сохранив путь к приложению.
+2. Проверьте, что TCP 443 свободен для nginx. Для отдельного IP-сертификата с проверкой HTTP-01 нужен также свободный публичный TCP 80 во время выпуска и продления. С согласия владельца установите [актуальный Certbot с поддержкой IP](https://letsencrypt.org/2026/03/11/shorter-certs-certbot/) в `/opt/collector-certbot`. Пример для переменной `PUBLIC_IP` с адресом сервера применим к отдельному узлу без другого веб-сервера.
+
+```bash
+/opt/collector-certbot/bin/certbot certonly --standalone --ip-address "$PUBLIC_IP" --preferred-profile shortlived --cert-name collector
+install -m 0644 deploy/collector.nginx /etc/nginx/sites-enabled/collector
+nginx -t && systemctl reload nginx
+install -m 0644 deploy/collector-renew.{service,timer} /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now collector-renew.timer
+/opt/collector-certbot/bin/certbot renew --cert-name collector --dry-run
+```
+
+3. В `systemctl edit receipt-split-bot` задайте в секции `[Service]` две строки `Environment=COLLECTOR_URL=https://<публичный-IP>` и `Environment=COLLECTOR_CHAT=<отрицательный-ID-группы>`. Адрес совпадает с origin браузера. Приложение слушает только `127.0.0.1:8891` в процессе бота. Второй процесс с тем же токеном запускать нельзя.
+4. После резервной копии и закрытия черновиков перезапустите службу бота. Проверьте состояние `polling`, HTTPS и ответ 403 на POST к `/api`, `/photo` и `/scan` без авторизации. Не включайте запись заголовков, тел запросов и URL Telegram в журналы.
+5. Добавьте `app` к существующему списку команд для нужного чата через [setMyCommands](https://core.telegram.org/bots/api#setmycommands). Для прямого перехода из группы укажите этот же HTTPS-адрес как Main Mini App в [BotFather](https://t.me/BotFather). Следующая команда `/app` проверяет эту настройку. Пока она выключена, кнопка ведёт через личный чат и `/start collector`. В обоих случаях работают проверки доступа.
+6. Проверьте сценарий в группе с помощью `/app`, откройте баланс и черновик, отмените его до записи. Снимки из приложения ограничены 10 МБ и 28 Мп, общий объём снимков из приложения в активных черновиках — 30 МБ. Для возврата к обычному боту уберите настройки Collector и перезапустите службу после закрытия черновиков. Таблица названий расходов совместима с прежней версией.
+
+Проверки на искусственных данных выполняются командами `python -m pytest -q` после установки `requirements-dev.txt` и `node --test miniapp/*.test.cjs`. HTTP-тесты слушают случайный порт на локальной машине.

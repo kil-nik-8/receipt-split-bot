@@ -1,3 +1,4 @@
 -r requirements.txt
+-r deploy/requirements-web.txt
 pytest==9.2.0
 pyarrow==26.0.1

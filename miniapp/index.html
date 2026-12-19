@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="referrer" content="same-origin">
+  <title>Collector · Расходы с друзьями</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="https://telegram.org/js/telegram-web-app.js?65"></script>
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <div class="collector-stage">
+    <div id="collector-mini" aria-label="Collector">
+      <!-- ISC License
+
+Copyright (c) 2026 Lucide Icons and Contributors
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+–
+
+The following Lucide icons are derived from the Feather project:
+
+airplay, alert-circle, alert-octagon, alert-triangle, aperture, arrow-down-circle, arrow-down-left, arrow-down-right, arrow-down, arrow-left-circle, arrow-left, arrow-right-circle, arrow-right, arrow-up-circle, arrow-up-left, arrow-up-right, arrow-up, at-sign, calendar, cast, check, chevron-down, chevron-left, chevron-right, chevron-up, chevrons-down, chevrons-left, chevrons-right, chevrons-up, circle, clipboard, clock, code, columns, command, compass, corner-down-left, corner-down-right, corner-left-down, corner-left-up, corner-right-down, corner-right-up, corner-up-left, corner-up-right, crosshair, database, divide-circle, divide-square, dollar-sign, download, external-link, feather, frown, hash, headphones, help-circle, info, italic, key, layout, life-buoy, link-2, link, loader, lock, log-in, log-out, maximize, meh, minimize, minimize-2, minus-circle, minus-square, minus, monitor, moon, more-horizontal, more-vertical, move, music, navigation-2, navigation, octagon, pause-circle, percent, plus-circle, plus-square, plus, power, radio, rss, search, server, share, shopping-bag, sidebar, smartphone, smile, square, table-2, tablet, target, terminal, trash-2, trash, triangle, tv, type, upload, x-circle, x-octagon, x-square, x, zoom-in, zoom-out
+
+The MIT License (MIT) (for the icons listed above)
+
+Copyright (c) 2013-present Cole Bemis
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+ --><svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" class="icons" aria-hidden="true"><defs><symbol viewBox="0 0 24 24" id="ci-ArrowDownLeft"><path d="M17 7 7 17"/><path d="M17 17H7V7"/></symbol>
+<symbol viewBox="0 0 24 24" id="ci-ArrowUpRight"><path d="M7 7h10v10"/><path d="M7 17 17 7"/></symbol>
+<symbol viewBox="0 0 24 24" id="ci-ArrowRight"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></symbol>
+<symbol viewBox="0 0 24 24" id="ci-ArrowLeft"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></symbol>
+<symbol viewBox="0 0 24 24" id="ci-ArrowRightLeft"><path d="m16 3 4 4-4 4"/><path d="M20 7H4"/><path d="m8 21-4-4 4-4"/><path d="M4 17h16"/></symbol>
+<symbol viewBox="0 0 24 24" id="ci-ChevronRight"><path d="m9 18 6-6-6-6"/></symbol>
+<symbol viewBox="0 0 24 24" id="ci-Plus"><path d="M5 12h14"/><path d="M12 5v14"/></symbol>
+<symbol viewBox="0 0 24 24" id="ci-Moon"><path d="M20.985 12.486a9 9 0 1 1-9.473-9.472c.405-.022.617.46.402.803a6 6 0 0 0 8.268 8.268c.344-.215.825-.004.803.401"/></symbol>
+<symbol viewBox="0 0 24 24" id="ci-Sun"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></symbol>
+<symbol viewBox="0 0 24 24" id="ci-History"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></symbol>
+<symbol viewBox="0 0 24 24" id="ci-ReceiptText"><path d="M13 16H8"/><path d="M14 8H8"/><path d="M16 12H8"/><path d="M4 3a1 1 0 0 1 1-1 1.3 1.3 0 0 1 .7.2l.933.6a1.3 1.3 0 0 0 1.4 0l.934-.6a1.3 1.3 0 0 1 1.4 0l.933.6a1.3 1.3 0 0 0 1.4 0l.933-.6a1.3 1.3 0 0 1 1.4 0l.934.6a1.3 1.3 0 0 0 1.4 0l.933-.6A1.3 1.3 0 0 1 19 2a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1 1.3 1.3 0 0 1-.7-.2l-.933-.6a1.3 1.3 0 0 0-1.4 0l-.934.6a1.3 1.3 0 0 1-1.4 0l-.933-.6a1.3 1.3 0 0 0-1.4 0l-.933.6a1.3 1.3 0 0 1-1.4 0l-.934-.6a1.3 1.3 0 0 0-1.4 0l-.933.6a1.3 1.3 0 0 1-.7.2 1 1 0 0 1-1-1z"/></symbol>
+<symbol viewBox="0 0 24 24" id="ci-Wallet"><path d="M19 7V4a1 1 0 0 0-1-1H5a2 2 0 0 0 0 4h15a1 1 0 0 1 1 1v4h-3a2 2 0 0 0 0 4h3a1 1 0 0 0 1-1v-2a1 1 0 0 0-1-1"/><path d="M3 5v14a2 2 0 0 0 2 2h15a1 1 0 0 0 1-1v-4"/></symbol>
+<symbol viewBox="0 0 24 24" id="ci-House"><path d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8"/><path d="M3 10a2 2 0 0 1 .709-1.528l7-6a2 2 0 0 1 2.582 0l7 6A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol>
+<symbol viewBox="0 0 24 24" id="ci-PencilLine"><path d="M13 21h8"/><path d="m15 5 4 4"/><path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/></symbol>
+<symbol viewBox="0 0 24 24" id="ci-Check"><path d="M20 6 9 17l-5-5"/></symbol>
+<symbol viewBox="0 0 24 24" id="ci-ScanLine"><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><path d="M7 12h10"/></symbol>
+<symbol viewBox="0 0 24 24" id="ci-Utensils"><path d="M3 2v7c0 1.1.9 2 2 2h4a2 2 0 0 0 2-2V2"/><path d="M7 2v20"/><path d="M21 15V2a5 5 0 0 0-5 5v6c0 1.1.9 2 2 2h3Zm0 0v7"/></symbol>
+<symbol viewBox="0 0 24 24" id="ci-Trash2"><path d="M10 11v6"/><path d="M14 11v6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M3 6h18"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></symbol>
+<symbol viewBox="0 0 24 24" id="ci-Camera"><path d="M13.997 4a2 2 0 0 1 1.76 1.05l.486.9A2 2 0 0 0 18.003 7H20a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2h1.997a2 2 0 0 0 1.759-1.048l.489-.904A2 2 0 0 1 10.004 4z"/><circle cx="12" cy="13" r="3"/></symbol>
+<symbol viewBox="0 0 24 24" id="ci-Image"><rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></symbol>
+<symbol viewBox="0 0 24 24" id="ci-Images"><path d="m22 11-1.296-1.296a2.4 2.4 0 0 0-3.408 0L11 16"/><path d="M4 8a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2"/><circle cx="13" cy="7" r="1" fill="currentColor"/><rect x="8" y="2" width="14" height="14" rx="2"/></symbol>
+<symbol viewBox="0 0 24 24" id="ci-AlertTriangle"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></symbol>
+<symbol viewBox="0 0 24 24" id="ci-ZoomIn"><circle cx="11" cy="11" r="8"/><line x1="21" x2="16.65" y1="21" y2="16.65"/><line x1="11" x2="11" y1="8" y2="14"/><line x1="8" x2="14" y1="11" y2="11"/></symbol>
+<symbol viewBox="0 0 24 24" id="ci-ZoomOut"><circle cx="11" cy="11" r="8"/><line x1="21" x2="16.65" y1="21" y2="16.65"/><line x1="8" x2="14" y1="11" y2="11"/></symbol>
+<symbol viewBox="0 0 24 24" id="ci-RotateCcw"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></symbol>
+</defs></svg>
+      <template id="cash-art"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 140" aria-hidden="true">
+  <defs>
+    <linearGradient id="colcash-note" x1="0" y1="0" x2=".44" y2="1">
+      <stop stop-color="#f6ffac"/>
+      <stop offset=".23" stop-color="#c1ff7f"/>
+      <stop offset=".72" stop-color="#77efa2"/>
+      <stop offset="1" stop-color="#3bdfa5"/>
+    </linearGradient>
+    <linearGradient id="colcash-edge" gradientUnits="userSpaceOnUse" x1="16" x2="167" y1="0" y2="0">
+      <stop stop-color="#40dcb4"/>
+      <stop offset=".14" stop-color="#17b99d"/>
+      <stop offset=".248" stop-color="#10a593"/>
+      <stop offset=".272" stop-color="#1bc39c"/>
+      <stop offset=".296" stop-color="#67e99f"/>
+      <stop offset=".47" stop-color="#52db91"/>
+      <stop offset=".86" stop-color="#24cb90"/>
+      <stop offset=".99" stop-color="#0db399"/>
+    </linearGradient>
+    <linearGradient id="colcash-strap" x1="0" y1="0" x2=".15" y2="1">
+      <stop stop-color="#ffecb3"/>
+      <stop offset=".16" stop-color="#fffadf"/>
+      <stop offset=".6" stop-color="#fffff8"/>
+      <stop offset="1" stop-color="#fff4cc"/>
+    </linearGradient>
+    <linearGradient id="colcash-wrap" x1=".47" y1=".15" x2=".78" y2=".84">
+      <stop stop-color="#ffdc8a"/>
+      <stop offset=".55" stop-color="#f0bd73"/>
+      <stop offset="1" stop-color="#e6a969"/>
+    </linearGradient>
+    <linearGradient id="colcash-ink" x1=".32" y1="0" x2=".55" y2="1">
+      <stop stop-color="#009e74"/>
+      <stop offset="1" stop-color="#006c5f"/>
+    </linearGradient>
+    <linearGradient id="colcash-goldedge" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#ffcf4f"/>
+      <stop offset=".15" stop-color="#ff971c"/>
+      <stop offset=".33" stop-color="#ffe076"/>
+      <stop offset=".47" stop-color="#ffb31e"/>
+      <stop offset=".72" stop-color="#fb7719"/>
+      <stop offset="1" stop-color="#e95d20"/>
+    </linearGradient>
+    <linearGradient id="colcash-goldrim" x1=".25" y1=".06" x2=".68" y2=".94">
+      <stop stop-color="#fff7ae"/>
+      <stop offset=".37" stop-color="#ffc431"/>
+      <stop offset=".5" stop-color="#fff594"/>
+      <stop offset=".8" stop-color="#ffdb4f"/>
+      <stop offset="1" stop-color="#ff9f10"/>
+    </linearGradient>
+    <linearGradient id="colcash-gold" x1=".15" y1=".12" x2=".85" y2=".88">
+      <stop stop-color="#ffb116"/>
+      <stop offset=".4" stop-color="#ffd44d"/>
+      <stop offset=".55" stop-color="#ffda54"/>
+      <stop offset="1" stop-color="#ff9910"/>
+    </linearGradient>
+    <radialGradient id="colcash-shade">
+      <stop stop-color="#17107c" stop-opacity=".49"/>
+      <stop offset="1" stop-color="#17107c" stop-opacity="0"/>
+    </radialGradient>
+    <path id="colcash-ruble" fill-rule="evenodd" d="M-8.5-14H2C16.2-14 16.2 4.1 2 4.1H-2.6V6.4H6.7V10.5H-2.6V15H-8.5V10.5H-12.4V6.4H-8.5V4.1H-12.4V-.8H-8.5ZM-2.6-9V-.8H2C8.5-.8 8.5-9 2-9Z"/>
+    <path id="colcash-page" d="M16.2 67.1L54.3 104.85Q57.8 108.2 62.44 106.17L164.73 61.4Q167.4 60.25 167.4 58.9" fill="none"/>
+    <g id="colcash-sheet">
+      <use href="#colcash-page" stroke="#006d65" stroke-opacity=".4" stroke-width="1.25"/>
+      <use href="#colcash-page" y="1.2" stroke="#d7ffb0" stroke-opacity=".55" stroke-width=".95"/>
+    </g>
+    <g id="colcash-coin">
+      <path d="M0-24h-5a24 24 0 0 0 0 48H0Z" fill="url(#colcash-goldedge)"/>
+      <path d="M-22-16.5h5m-8 3.8h5m-7 4h5m-6 4.25h5M-29 0h5m-4.5 4.4h5m-3.8 4h5m-3.2 4h5m-2.2 3.75h5m-2.1 3.1h5m-1 2.4h5" fill="none" stroke="#bc5f09" stroke-opacity=".45" stroke-width=".95"/>
+      <circle r="24" fill="url(#colcash-goldrim)"/>
+      <path d="M-22 8A23.5 23.5 0 0 1 11-20.8" fill="none" stroke="#fffacc" stroke-width="1.4" stroke-linecap="round"/>
+      <circle cy=".6" r="20.5" fill="#ffef82"/>
+      <circle cy="-.5" r="20.3" fill="#ed8610"/>
+      <circle cy=".35" r="19.5" fill="url(#colcash-gold)"/>
+      <use href="#colcash-ruble" x="1.9" y="1.6" fill="#dc710c"/>
+      <use href="#colcash-ruble" x="1.1" y="-.45" fill="#fff9bc"/>
+      <path d="M10 15.5Q16 12 18.3 5.2" fill="none" stroke="#fff59a" stroke-linecap="round" stroke-width="1"/>
+    </g>
+    <path id="colcash-star" d="M0-9C1.5-2 2-1.6 7.3 0 2 1.5 1.4 2 0 9-1.4 2-2 1.5-7.3 0-2-1.6-1.5-2 0-9Z" fill="#fffdf3"/>
+  </defs>
+  <ellipse cx="92" cy="106" rx="74" ry="27" transform="rotate(-8 92 106)" fill="url(#colcash-shade)"/>
+  <use href="#colcash-coin" transform="translate(36 27) rotate(-23) scale(.57 .76)"/>
+  <path d="M16 66.45L124 18 167.4 58.9V80.9Q167.4 82.25 164.73 83.4L62.44 128.17Q57.8 130.2 54.3 126.85L17.48 91.35Q16 89.9 16 88.45Z" fill="url(#colcash-edge)"/>
+  <use href="#colcash-sheet" y="2"/>
+  <use href="#colcash-sheet" y="5.6"/>
+  <use href="#colcash-sheet" y="9.2"/>
+  <use href="#colcash-sheet" y="12.8"/>
+  <use href="#colcash-sheet" y="16.4"/>
+  <use href="#colcash-sheet" y="20"/>
+  <g transform="matrix(.93 -.407 .695 .67 14 66)">
+    <rect width="120" height="63" rx="5" fill="url(#colcash-note)" stroke="#d1ff95" stroke-width="1.3"/>
+    <path d="M4.6 12Q12 12 12 5H108Q108 12 115.4 12V51Q108 51 108 58H12Q12 51 4.6 51Z" fill="none" stroke="#198f67" stroke-opacity=".51" stroke-width="1.9"/>
+    <path d="M7.5 24v15M112.5 24v15" fill="none" stroke="#f3ffd3" stroke-width="1.8" stroke-linecap="round"/>
+    <circle cx="13.5" cy="31.5" r="3.6" fill="#159e73" opacity=".8"/>
+    <circle cx="103" cy="31.5" r="6.8" fill="#15ac75" opacity=".66"/>
+    <circle cx="103" cy="31.5" r="3.8" fill="#b9ff9f"/>
+    <g transform="translate(68 31.5)">
+      <ellipse rx="23.6" ry="24.8" stroke="#0aab73" stroke-width="1.7" fill="#3fd994"/>
+      <ellipse rx="21" ry="22" fill="#edffca"/>
+      <use href="#colcash-ruble" x="1.7" y=".75" fill="#96e2a3"/>
+      <use href="#colcash-ruble" x="1.1" y="-.6" fill="url(#colcash-ink)"/>
+    </g>
+    <path d="M19.2 0H43V63H19.2Z" fill="#006c55" opacity=".17"/>
+    <path d="M17.5-.9H40V63.5H17.5Z" fill="url(#colcash-strap)"/>
+    <path d="M20 .5V62M37.5.5V62" fill="none" stroke="#f0ce84" opacity=".76" stroke-width=".9"/>
+    <path d="M3 0H103" stroke="#f6ffcb" stroke-width="1.5" stroke-linecap="round" opacity=".9"/>
+  </g>
+  <path d="M95 92L98 90.7V113.6L95 114.9Z" fill="#008167" opacity=".27"/>
+  <path d="M74.06 100.9L94.99 91.93Q95.8 92.4 95.8 93.7V112.9Q95.8 114.3 94.99 114.65L74.06 123.8Z" fill="url(#colcash-wrap)"/>
+  <path d="M76.5 101V122.5M93.3 93.3V115.1" fill="none" stroke="#dc985c" stroke-width="1.1"/>
+  <path d="M74.1 101.05L94.95 91.95" stroke="#fff3ba" stroke-width="1.45" stroke-linecap="round"/>
+  <ellipse cx="139" cy="100" rx="36" ry="32" fill="url(#colcash-shade)"/>
+  <use href="#colcash-coin" transform="translate(146 101) rotate(21) scale(.93 1.14)"/>
+  <use href="#colcash-star" transform="translate(76 18) rotate(9)"/>
+  <use href="#colcash-star" transform="translate(158 29) scale(.8)"/>
+  <use href="#colcash-star" transform="translate(26 112) rotate(-7) scale(1.05)"/>
+  <circle cx="16" cy="45" r="2" fill="#d6e7ff"/>
+  <circle cx="106" cy="126" r="2" fill="#f3fcd8"/>
+</svg>
+</template>
+      <template id="scan-art"><svg class="scan-art" viewBox="0 0 145 125" fill="none" aria-hidden="true">
+    <g transform="rotate(10 75 58)">
+      <path d="M37 18H113V118l-7-5-7 5-7-5-7 5-7-5-7 5-7-5-7 5-7-5-7 5-6-4Z" fill="#222476" opacity=".27"/>
+      <path d="M32 10H108V110l-7-5-7 5-7-5-7 5-7-5-7 5-7-5-7 5-7-5-7 5-6-4Z" fill="#fffdf8"/>
+      <g stroke="#b6bae5" stroke-linecap="round" stroke-width="4">
+        <path d="M45 42h27m-27 12h21m-21 12h32m8-24h10M85 54h10M85 66h10"/>
+        <path d="M45 80h50" stroke-dasharray="2 5" stroke-width="2"/>
+      </g>
+      <path d="M45 24h21m-21 66h25m12 0h13" stroke="#5259d2" stroke-linecap="round" stroke-width="6"/>
+    </g>
+    <path d="M13 44V29q0-6 6-6h13m77 0h13q6 0 6 6v15m0 32v15q0 6-6 6h-13m-77 0H19q-6 0-6-6V76" stroke="white" stroke-width="3.2" stroke-linecap="round"/>
+    <path d="M11 60h119" stroke="#17ca99" stroke-width="7" stroke-opacity=".35" stroke-linecap="round"/>
+    <path d="M11 60h119" stroke="#77ffce" stroke-width="3" stroke-linecap="round"/>
+    <path d="M120 2l2.4 6.6L129 11l-6.6 2.4L120 20l-2.4-6.6L111 11l6.6-2.4Z" fill="#fff"/>
+  </svg></template>
+      <input type="file" id="camera" accept="image/*" capture="environment" hidden aria-label="Снять чек">
+      <input type="file" id="gallery" accept="image/jpeg,image/png,image/webp" hidden aria-label="Фото чека из галереи">
+      <div id="collector-screen">
+        <main class="center">
+          <h1>Collector</h1>
+          <p role="status">Открываю расходы группы…</p>
+          <noscript>Для работы нужен JavaScript. Откройте приложение из группы через /app.</noscript>
+        </main>
+      </div>
+      <div id="collector-status" role="status" aria-live="polite"></div>
+    </div>
+  </div>
+</body>
+</html>

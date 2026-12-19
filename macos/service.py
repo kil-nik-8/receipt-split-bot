@@ -88,6 +88,9 @@ def add_pairing(app, allowed, expected, *, expected_id=None):
             application.stop_running()
             return
         activate(bot.id, current)
+        if os.getenv("COLLECTOR_URL"):
+            from receiptbot.mini import start_mini
+            await start_mini(application, os.environ["COLLECTOR_URL"], int(os.environ["COLLECTOR_CHAT"]))
         status("ready", bot)
 
     async def start(update, context):

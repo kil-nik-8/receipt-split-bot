@@ -1,0 +1,36 @@
+# Include from the http context. Only the public UI and three protected endpoints.
+limit_req_zone $binary_remote_addr zone=collector_calls:1m rate=10r/s;
+server {
+    listen 443 ssl default_server;
+    server_name _;
+    ssl_certificate /etc/letsencrypt/live/collector/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/collector/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    server_tokens off;
+    access_log off;
+    error_log /var/log/nginx/collector-error.log crit;
+    client_max_body_size 10m;
+    client_body_timeout 25s;
+    limit_req_status 429;
+    add_header X-Content-Type-Options nosniff always;
+    add_header Cache-Control no-store always;
+    add_header Referrer-Policy same-origin always;
+    add_header Content-Security-Policy "default-src 'none'; script-src 'self' https://telegram.org; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors https://web.telegram.org https://*.telegram.org" always;
+    root /opt/receipt-split-bot/app/miniapp;
+    location = / { try_files /index.html =404; }
+    location ~ ^/(index\.html|app\.js|style\.css)$ { try_files $uri =404; }
+    location ~ ^/(api|scan|photo)$ {
+        limit_req zone=collector_calls burst=25 nodelay;
+        limit_except POST { deny all; }
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_pass http://127.0.0.1:8891;
+        proxy_connect_timeout 3s;
+        proxy_read_timeout 150s;
+        proxy_request_buffering off;
+        proxy_buffering off;
+    }
+    location / { return 404; }
+}

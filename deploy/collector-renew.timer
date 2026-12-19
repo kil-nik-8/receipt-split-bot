@@ -1,0 +1,10 @@
+[Unit]
+Description=Check the short-lived Collector certificate three times a day
+
+[Timer]
+OnCalendar=*-*-* 00,08,16:30:00 UTC
+RandomizedDelaySec=20m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

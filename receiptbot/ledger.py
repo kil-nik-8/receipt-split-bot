@@ -31,6 +31,10 @@ class Ledger:
                 event INTEGER REFERENCES events(id), user INTEGER,
                 amount INTEGER NOT NULL CHECK(amount >= 0), PRIMARY KEY(event, user)
             );
+            CREATE TABLE IF NOT EXISTS event_titles (
+                event INTEGER PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE,
+                title TEXT NOT NULL CHECK(length(title) BETWEEN 1 AND 80)
+            );
             CREATE TABLE IF NOT EXISTS reminders (chat INTEGER PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS ocr_stats (
                 chat INTEGER, rating INTEGER CHECK(rating BETWEEN 0 AND 2),
@@ -147,8 +151,11 @@ class Ledger:
     def members(self, chat: int) -> dict[int, str]:
         return dict(self.db.execute("SELECT user,name FROM members WHERE chat=? ORDER BY user", (chat,)))
 
-    def record(self, chat: int, token: str, payer: int, shares: dict[int, int], *, bill=None) -> bool:
+    def record(self, chat: int, token: str, payer: int, shares: dict[int, int], *,
+               bill=None, title: str | None = None) -> bool:
         """Atomically record an expense once, using a stable receipt token."""
+        if title is not None and (not isinstance(title, str) or not title.strip() or len(title) > 80):
+            raise ValueError("Укажите название расхода до 80 символов.")
         if (not shares or any(type(v) is not int or v < 0 for v in shares.values())
                 or sum(shares.values()) <= 0 or not set(shares) <= self.members(chat).keys()):
             raise ValueError("Некорректные доли или участники.")
@@ -162,12 +169,38 @@ class Ledger:
             self.db.executemany("INSERT INTO shares VALUES(?,?,?)", (
                 (event.lastrowid, user, amount) for user, amount in shares.items()
             ))
+            if title is not None:
+                self.db.execute("INSERT INTO event_titles VALUES(?,?)", (event.lastrowid, title))
             if bill:
                 # Committing a debt and protecting its original message must be atomic.
                 bot, message = bill
                 self.db.execute("DELETE FROM temporary_bills WHERE bot=? AND chat=? AND message=?",
                                 (bot, chat, message))
         return True
+
+    def recent_events(self, chat: int) -> list[dict]:
+        """Return at most 100 complete events. Only totals and shares exist for old records."""
+        rows = self.db.execute("""
+            WITH recent AS (
+                SELECT id, payer, CAST(strftime('%s', created) AS INTEGER) AS ts,
+                       token LIKE 'paid:%' AS payment,
+                       token LIKE 'expense:%' OR token LIKE 'mini:expense:%' AS expense
+                FROM events WHERE chat=? ORDER BY id DESC LIMIT 100
+            )
+            SELECT id, ts, payer, payment, expense, title, user, amount
+            FROM recent JOIN shares ON shares.event=id
+            LEFT JOIN event_titles ON event_titles.event=id
+            ORDER BY id DESC, user
+        """, (chat,))
+        events = {}
+        for event_id, ts, payer, paid, expense, title, user, amount in rows:
+            if event_id not in events:
+                label = "Возврат долга" if paid else title or ("Расход" if expense else "Чек")
+                events[event_id] = dict(id=event_id, date=ts, payer=payer, title=label,
+                                        amount=0, shares={}, payment=bool(paid))
+            events[event_id]["shares"][user] = amount
+            events[event_id]["amount"] += amount
+        return list(events.values())
 
     def debts(self, chat: int) -> list[tuple[int, int, int]]:
         """Net opposite transfers per pair. Return (debtor, creditor, amount)."""

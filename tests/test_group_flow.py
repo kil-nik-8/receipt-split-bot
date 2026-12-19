@@ -5,9 +5,9 @@ from itertools import count
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
-from telegram import Message, MessageEntity, Update
+from telegram import ChatMemberMember, Message, MessageEntity, Update, User
 from telegram.ext import ExtBot
 from telegram.request import BaseRequest
 
@@ -59,11 +59,15 @@ class OfflineTelegram(BaseRequest):
             result = True
         elif endpoint in ("sendMessage", "editMessageText"):
             p = request_data.parameters
-            assert p["chat_id"] == CHAT["id"]
+            if p["chat_id"] == FRIEND["id"]:
+                assert "web_app" in p["reply_markup"]["inline_keyboard"][0][0]
+            else:
+                assert p["chat_id"] == CHAT["id"]
             if endpoint == "sendMessage":
                 self.last_send = p
             self.last = {"message_id": p.get("message_id") or next(self.ids), "date": 1,
-                         "chat": CHAT, "from": BOT, "text": p["text"]}
+                         "chat": CHAT if p["chat_id"] < 0 else {"type": "private", "id": p["chat_id"]},
+                         "from": BOT, "text": p["text"]}
             if p.get("message_thread_id"):
                 self.last.update(is_topic_message=True, message_thread_id=p["message_thread_id"])
             if p.get("entities"):
@@ -117,6 +121,7 @@ class GroupFlowTest(IsolatedAsyncioTestCase):
         db, allowed = Ledger(":memory:"), set()
         self.addCleanup(db.db.close)
         app = build_app("", db, allowed, client=client, group_sharing=True)
+        self.app = app
         service.add_pairing(app, allowed, BOT["username"])
         scanner = app.bot_data["receipt_bot"].scanner = Mock()
         await self.enterAsyncContext(app)
@@ -146,6 +151,31 @@ class GroupFlowTest(IsolatedAsyncioTestCase):
         await message(text="/connect@split_test_bot")
         self.assertIn(CHAT["id"], allowed)
         return api, db, scanner, message, press
+
+    async def test_collector_group_and_private_launch(self):
+        from aiohttp.web import TCPSite
+
+        # Use the actual Telegram dispatcher and an ephemeral HTTP listener.
+        with patch("receiptbot.mini.web.TCPSite", side_effect=lambda r, h, p: TCPSite(r, h, 0)):
+            with patch.dict("os.environ", COLLECTOR_URL="https://example.org", COLLECTOR_CHAT=str(CHAT["id"])):
+                api, db, _, message, _ = await self.connected_group()
+        self.addAsyncCleanup(self.app.post_stop, self.app)
+        await message(sender=FRIEND, text="/app@split_test_bot")
+        button = api.last["reply_markup"]["inline_keyboard"][0][0]
+        self.assertEqual(button["url"], "https://t.me/split_test_bot?start=collector")
+        friend = ChatMemberMember(User(**FRIEND))
+        with patch.object(ExtBot, "get_chat_member", AsyncMock(return_value=friend)):
+            await message(sender=FRIEND, chat={"type": "private", "id": FRIEND["id"]}, text="/start collector")
+        button = api.last["reply_markup"]["inline_keyboard"][0][0]
+        self.assertEqual(button["web_app"]["url"], "https://example.org/?launch=collector")
+        with patch.dict(BOT, has_main_web_app=True):
+            await message(text="/app")
+        self.assertEqual(api.last["reply_markup"]["inline_keyboard"][0][0]["url"],
+                         "https://t.me/split_test_bot?startapp=collector")
+        await message(text="/expense 150 Такси")
+        url = api.last["reply_markup"]["inline_keyboard"][0][0]["url"]
+        self.assertTrue(url.startswith("https://t.me/split_test_bot?startapp=receipt_"))
+        self.assertEqual(db.debts(CHAT["id"]), [])
 
     async def test_latest_reply_per_command_shared_by_group_members(self):
         api, db, _, message, _ = await self.connected_group()

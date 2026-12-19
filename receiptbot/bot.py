@@ -77,6 +77,9 @@ class Draft:
     rating: int | None = None
     expense_name: str | None = None
     expense_reply_id: int | None = None
+    app_url: str | None = None
+    photo_file_id: str | None = field(default=None, repr=False)
+    photo_data: bytes | None = field(default=None, repr=False)
 
     def __post_init__(self):
         self.items = list(self.receipt.items)
@@ -301,6 +304,10 @@ class Draft:
 
     def preview(self, names: dict[int, str]):
         text, keyboard = preview(self, names)
+        if self.app_url and not self.private:
+            label = "Открыть расход в Collector" if self.expense_name else "Открыть и разделить чек"
+            keyboard = InlineKeyboardMarkup([[InlineKeyboardButton(label, url=self.app_url)],
+                                             *keyboard.inline_keyboard])
         return money_text(text), keyboard
 
 
@@ -311,6 +318,8 @@ class Bot:
         self.group_sharing = group_sharing
         self.drafts: dict[tuple[int, int], Draft] = {}
         self.lock = asyncio.Lock()
+        self.changes = asyncio.Lock()
+        self.mini = None
         self.scanner = None
         self.access_version = Counter()
 
@@ -400,6 +409,9 @@ class Bot:
             self.ledger.join(chat, user.id, display_name(user))
         token = hashlib.sha256(receipt.receipt_id.encode() if receipt.receipt_id else data).hexdigest()
         draft = Draft(user.id, token, receipt, private=private, share_enabled=private and self.group_sharing)
+        if self.mini and self.mini.enabled(chat) and not private:
+            self.mini.attach(draft)
+            draft.photo_file_id = media.file_id
         self.drafts[chat, status.message_id] = draft
         text, keyboard = draft.private_preview() if private else draft.preview(self.names(chat))
         await send_text(status.edit_text, text, reply_markup=keyboard)
@@ -455,6 +467,8 @@ class Bot:
         token = f"expense:{msg.message_id}"
         draft = Draft(user.id, token, Receipt([], amount), expense_name=name,
                       expense_reply_id=msg.message_id if from_reply else None)
+        if self.mini and self.mini.enabled(chat):
+            self.mini.attach(draft)
         self.ledger.join(chat, user.id, display_name(user))
         text, keyboard = draft.preview(self.names(chat))
         sent = await send_text(msg.reply_text, text, reply_markup=keyboard)
@@ -462,7 +476,8 @@ class Bot:
         await track(sent.message_id, draft=True, lifetime=DRAFT_TTL)
 
     async def command(self, update, context):
-        await self.handle_command(update, context)
+        async with self.changes:
+            await self.handle_command(update, context)
         if self.accept(update):
             await delete_user_command(update, context)
 
@@ -482,7 +497,14 @@ class Bot:
             return
         args = context.args
         track = partial(track_bill, self.ledger, context.bot, chat, msg, user.id, command)
-        if command == "expense":
+        if command == "app":
+            if self.mini and self.mini.enabled(chat):
+                await self.mini.refresh_launch()
+                await respond("Collector · Чеки, расходы и баланс группы",
+                              reply_markup=self.mini.keyboard())
+            else:
+                await respond("Откройте /app в подключённой группе с миниаппом.")
+        elif command == "expense":
             await self.expense(msg, user, args, track)
         elif command == "stats":
             if msg.chat.type != "private":
@@ -546,7 +568,8 @@ class Bot:
             elif msg.chat.type == "private":
                 await respond(PRIVATE_HELP)
             else:
-                await respond(HELP, reply_markup=self.expense_button())
+                extra = "\n\n/app — открыть Collector" if self.mini and self.mini.enabled(chat) else ""
+                await respond(HELP + extra, reply_markup=self.expense_button())
 
     @staticmethod
     def connect_button(context):
@@ -581,6 +604,8 @@ class Bot:
         if chat not in draft.destinations or chat not in self.allowed or chat >= 0:
             raise ValueError("Сначала выбери подключённую группу.")
         group = Draft(user.id, draft.token, Receipt(list(draft.items), draft.total))
+        if self.mini and self.mini.enabled(chat):
+            self.mini.attach(group)
         payer = display_name(user)
         text, keyboard = group.preview({user.id: payer})
         message = await send_text(context.bot.send_message, text, chat_id=chat, reply_markup=keyboard)
@@ -635,7 +660,40 @@ class Bot:
                 scope = context.bot.id, key[0], topic_id(query.message) or 0, "paid"
                 self.ledger.remember_replies(scope, extra_ids)
 
+    def finish(self, key, user, bot_id, action):
+        """One commit path for both Telegram buttons and the web UI, with no awaits."""
+        chat, message = key
+        draft = self.drafts.get(key)
+        if (not draft or draft.private or draft.expires <= monotonic() or chat not in self.allowed
+                or action not in ("save", "cancel")):
+            raise ValueError("Этот расчёт уже закрыт.")
+        if user != draft.owner:
+            raise ValueError("Доступно только плательщику.")
+        kind = "Расход" if draft.expense_name else "Чек"
+        notice = f"{kind} отменён."
+        if action == "save":
+            if not draft.reviewing:
+                raise ValueError("Сначала подведи итог и проверь доли.")
+            shares = draft.validated_shares()
+            names = self.names(chat)
+            if not draft.has_transfer(shares):
+                notice = compose(*summary(draft, names), sep="\n")
+            elif self.ledger.record(chat, draft.token, user, shares, bill=(bot_id, message),
+                                    title=draft.expense_name):
+                del self.drafts[key]
+                lines = [f"{kind} учтён", *summary(draft, names), "Все долги — /balance"]
+                return True, [money_text(compose(*lines[i:i + RESULT_PAGE], sep="\n"))
+                              for i in range(0, len(lines), RESULT_PAGE)]
+            else:
+                notice = f"Этот {kind.lower()} уже учтён."
+        del self.drafts[key]
+        return False, [notice]
+
     async def callback(self, update, context):
+        async with self.changes:
+            await self._callback(update, context)
+
+    async def _callback(self, update, context):
         query, user = update.callback_query, update.effective_user.id
         if not self.accept(update) or not query.message:
             await query.answer("Этот чат недоступен.")
@@ -713,35 +771,17 @@ class Bot:
         names = self.names(chat)
         notice = None
         if action in ("save", "cancel"):
-            if user != draft.owner:
-                await query.answer("Доступно только плательщику.")
+            try:
+                recorded, messages = self.finish(key, user, context.bot.id, action)
+            except ValueError as exc:
+                await query.answer(str(exc))
                 return
-            kind = "Расход" if draft.expense_name else "Чек"
-            notice = f"{kind} отменён."
-            if action == "save":
-                if not draft.reviewing:
-                    await query.answer("Сначала подведи итог и проверь доли.")
-                    return
-                try:
-                    shares = draft.validated_shares()
-                except ValueError as exc:
-                    await query.answer(str(exc))
-                    return
-                if not draft.has_transfer(shares):
-                    notice = compose(*summary(draft, names), sep="\n")
-                elif self.ledger.record(chat, draft.token, user, shares, bill=(context.bot.id, key[1])):
-                    del self.drafts[key]
-                    lines = [f"{kind} учтён", *summary(draft, names), "Все долги — /balance"]
-                    messages = [money_text(compose(*lines[i:i + RESULT_PAGE], sep="\n"))
-                                for i in range(0, len(lines), RESULT_PAGE)]
-                    await self.publish_result(query, context, key, messages)
-                    if draft.expense_reply_id is not None:
-                        await delete_group_input(context.bot, update.effective_chat, draft.expense_reply_id)
-                    return
-                else:
-                    notice = f"Этот {kind.lower()} уже учтён."
-            del self.drafts[key]
-            await self.close_without_debt(query, context, key, draft, notice)
+            if recorded:
+                await self.publish_result(query, context, key, messages)
+                if draft.expense_reply_id is not None:
+                    await delete_group_input(context.bot, update.effective_chat, draft.expense_reply_id)
+            else:
+                await self.close_without_debt(query, context, key, draft, messages[0])
             return
         if action == "refresh":
             # Keep current callbacks when the roster has not changed.
@@ -797,7 +837,7 @@ def build_app(token: str, ledger: Ledger, allowed: set[int], *, client=None, gro
     app = builder.build()
     bot = Bot(ledger, allowed, group_sharing=group_sharing)
     app.bot_data["receipt_bot"] = bot
-    commands = ["start", "help", "check", "expense", "join", "balance", "paid",
+    commands = ["start", "help", "app", "check", "expense", "join", "balance", "paid",
                 "total", "item", "remind", "id", "stats"]
     normal = filters.UpdateType.MESSAGE
     app.add_handler(CommandHandler(commands, bot.command, filters=normal))
