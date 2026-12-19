@@ -1,10 +1,10 @@
-// Run with node --test miniapp/app.test.cjs. No Telegram connection or live ledger.
+// Run with node --test tests/miniapp.test.cjs. No Telegram connection or live ledger.
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const vm = require('node:vm');
 const {readFileSync} = require('node:fs');
 const {webcrypto} = require('node:crypto');
-const source = readFileSync(__dirname + '/app.js', 'utf8');
+const source = readFileSync(__dirname + '/../miniapp/app.js', 'utf8');
 const flush = () => new Promise(resolve=>setImmediate(resolve));
 
 const groupKey='opaque-first-key', otherKey='opaque-second-key';
