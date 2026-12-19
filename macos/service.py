@@ -15,6 +15,7 @@ from telegram.ext import (
 
 from receiptbot.bot import PRIVATE_HELP, ROSTER_NOTICE, build_app
 from receiptbot.ledger import Ledger
+from receiptbot.replies import reply_to_command
 from .connect import DATA, claim, owner, write_file
 from .secret import read_token
 
@@ -97,7 +98,8 @@ def add_pairing(app, allowed, expected, *, expected_id=None):
         if claim(context.args[0], context.bot.id, user.id):
             activate(context.bot.id, user.id)
             status("polling", context.bot)
-            await update.message.reply_text("Этот Mac подключён.\n\n" + PRIVATE_HELP)
+            await reply_to_command(app.bot_data["receipt_bot"].ledger, update, context, "start",
+                                   "Этот Mac подключён.\n\n" + PRIVATE_HELP)
             raise ApplicationHandlerStop
 
     async def group(update, context):
@@ -132,7 +134,7 @@ def add_pairing(app, allowed, expected, *, expected_id=None):
                         "фотографией чека. Каждый сможет отметить свои позиции.\n"
                         f"{ROSTER_NOTICE}\n"
                         f"Владелец может отключить группу командой /disconnect@{bot.username}.")
-        await update.message.reply_text(text)
+        await reply_to_command(app.bot_data["receipt_bot"].ledger, update, context, command[1:], text)
         raise ApplicationHandlerStop
 
     async def guard(update, context):

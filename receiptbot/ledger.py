@@ -35,7 +35,34 @@ class Ledger:
                 chat INTEGER, rating INTEGER CHECK(rating BETWEEN 0 AND 2),
                 count INTEGER NOT NULL, PRIMARY KEY(chat, rating)
             );
+            CREATE TABLE IF NOT EXISTS command_replies (
+                bot INTEGER, chat INTEGER, topic INTEGER, command TEXT, message INTEGER,
+                created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY(bot, chat, topic, command, message)
+            );
         """)
+
+    def remember_replies(self, scope, messages: list[int]) -> list[int]:
+        """Store only bot message IDs and return earlier replies still eligible for deletion."""
+        with self.db:
+            self.db.execute("DELETE FROM command_replies WHERE created <= datetime('now', '-48 hours')")
+            previous = self.db.execute(
+                "SELECT message FROM command_replies WHERE bot=? AND chat=? AND topic=? AND command=? "
+                "ORDER BY message",
+                scope
+            ).fetchall()
+            self.db.executemany(
+                "INSERT OR IGNORE INTO command_replies(bot,chat,topic,command,message) VALUES(?,?,?,?,?)",
+                ((*scope, message) for message in messages)
+            )
+        return [message for message, in previous if message not in messages]
+
+    def forget_replies(self, scope, messages: list[int]):
+        with self.db:
+            self.db.executemany(
+                "DELETE FROM command_replies WHERE bot=? AND chat=? AND topic=? AND command=? AND message=?",
+                ((*scope, message) for message in messages)
+            )
 
     def rate(self, chat: int, rating: int):
         """Store only counts. The active draft allows one vote per scan."""

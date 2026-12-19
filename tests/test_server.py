@@ -84,7 +84,9 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_server_restores_only_migrated_chats(self):
         bot = S(id=123456, username="Example_bot", get_webhook_info=AsyncMock(return_value=S(url="")))
-        app = S(bot=bot, stop_running=Mock(), add_handler=Mock())
+        db = Ledger("data/ledger.sqlite3")
+        self.addCleanup(db.db.close)
+        app = S(bot=bot, stop_running=Mock(), add_handler=Mock(), bot_data={"receipt_bot": S(ledger=db)})
         allowed = set()
         service.add_pairing(app, allowed, "example_bot", expected_id=123456)
         # No private pairing command is registered on a migrated installation.
@@ -99,13 +101,14 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.state(), "ready")
         self.assertEqual(allowed, {87, -30})
         request = S(effective_chat=S(id=-90, type="group"), effective_user=S(id=87, is_bot=False),
-                    message=S(sender_chat=None, text="/connect", reply_text=AsyncMock()))
+                    message=S(sender_chat=None, text="/connect", reply_text=AsyncMock(return_value=S(message_id=81))))
         with self.assertRaises(ApplicationHandlerStop):
             await guard(request, None)
         with self.assertRaises(ApplicationHandlerStop):
             await group(request, S(bot=bot, args=[]))
         await guard(request, None)
         self.assertEqual(allowed, {87, -30, -90})
+        self.assertEqual(db.remember_replies((bot.id, -90, 0, "connect"), []), [81])
 
     async def test_transient_polling_failure_and_recovery(self):
         class FakeBot(server.ServerBot):

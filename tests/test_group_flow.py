@@ -31,6 +31,8 @@ class OfflineTelegram(BaseRequest):
         self.ids = count(100)
         self.edited = asyncio.Event()
         self.requests = []
+        self.replies = []
+        self.deleted = []
 
     async def shutdown(self):
         pass
@@ -40,7 +42,12 @@ class OfflineTelegram(BaseRequest):
         self.requests.append(endpoint)
         if endpoint == "receipt.jpg":
             return 200, b"photo"
-        if endpoint in ("sendMessage", "editMessageText"):
+        if endpoint == "deleteMessages":
+            p = request_data.parameters
+            assert p["chat_id"] == CHAT["id"]
+            self.deleted.extend(p["message_ids"])
+            result = True
+        elif endpoint in ("sendMessage", "editMessageText"):
             p = request_data.parameters
             assert p["chat_id"] == CHAT["id"]
             self.last = {"message_id": p.get("message_id") or next(self.ids), "date": 1,
@@ -52,6 +59,7 @@ class OfflineTelegram(BaseRequest):
                 self.last["reply_markup"] = p["reply_markup"]
             if endpoint == "editMessageText":
                 self.edited.set()
+            self.replies.append(self.last)
             result = self.last
         else:
             result = {"getMe": BOT, "getWebhookInfo": dict(url="", has_custom_certificate=False,
@@ -116,6 +124,81 @@ class GroupFlowTest(IsolatedAsyncioTestCase):
         await message(text="/connect@split_test_bot")
         self.assertIn(CHAT["id"], allowed)
         return api, db, scanner, message, press
+
+    async def test_latest_reply_per_command_shared_by_group_members(self):
+        api, db, _, message, _ = await self.connected_group()
+        connected = api.last["message_id"]
+        await message(text="/balance@split_test_bot")
+        balance = api.last["message_id"]
+        await message(text="/help")
+        help_id = api.last["message_id"]
+        self.assertEqual(api.deleted, [])
+        await message(text="/BALANCE", sender=FRIEND)
+        self.assertEqual(api.requests[-2:], ["sendMessage", "deleteMessages"])
+        self.assertEqual(api.deleted, [balance])
+        latest = api.last["message_id"]
+        await message(text="/help@split_test_bot")
+        await message(text="/connect")
+        await message(text="/balance")
+        self.assertEqual(api.deleted, [balance, help_id, connected, latest])
+        self.assertFalse(any("#деньги" in m["text"] for m in api.replies))
+        self.assertEqual(db.version(CHAT["id"]), 0)
+
+    async def test_money_messages_are_tagged_and_survive_other_commands(self):
+        api, _, _, message, press = await self.connected_group()
+        await message(text="/check")
+        await message(text="/check@split_test_bot")
+        await message(text="/expense")
+        await message(text="/expense 250 🚕 Такси")
+        await press(OWNER, "cancel")
+        await message(text="/expense 125 Кофе")
+        draft = api.last
+        for reply in api.replies[1:]:
+            self.assertEqual(reply["text"].count("#деньги"), 1)
+        self.assertEqual(api.deleted, [])
+        await message(text="/total 350")
+        error = api.last["message_id"]
+        self.assertNotIn("#деньги", api.last["text"])
+        await message(text="/total 350", reply_to_message=draft)
+        self.assertEqual(api.deleted, [error])
+        self.assertEqual(api.last["message_id"], draft["message_id"])
+        self.assertIn("#деньги", api.last["text"])
+        await message(text="/total 400", reply_to_message=api.last)
+        await message(text="/expense 700 Обед")
+        self.assertEqual(api.deleted, [error])
+
+    async def test_each_remaining_command_replaces_its_own_reply(self):
+        api, _, _, message, _ = await self.connected_group()
+        for cmd in ("start", "join", "stats", "id", "remind", "item", "total", "disconnect"):
+            with self.subTest(command=cmd):
+                before = list(api.deleted)
+                await message(text=f"/{cmd}")
+                old = api.last["message_id"]
+                self.assertEqual(api.deleted, before)
+                await message(text=f"/{cmd}@split_test_bot")
+                self.assertNotEqual(api.last["message_id"], old)
+                self.assertEqual(api.deleted, [*before, old])
+
+    async def test_paid_and_balance_keep_separate_sets_of_pages(self):
+        api, db, _, message, press = await self.connected_group()
+        chat = CHAT["id"]
+        db.join(chat, OWNER["id"], OWNER["first_name"])
+        shares = {i: 500 for i in range(20, 45)}
+        for i in shares:
+            db.join(chat, i, f"Участник {i}")
+        db.record(chat, "large", OWNER["id"], shares)
+        await message(text="/balance")
+        balance = [m["message_id"] for m in api.replies[1:]]
+        self.assertEqual(len(balance), 2)
+        await message(text="/paid")
+        await press(OWNER, "paid", FRIEND["id"])
+        paid = [m["message_id"] for m in api.replies[-2:]]
+        self.assertEqual(len(set(paid)), 2)
+        await message(text="/balance")
+        self.assertEqual(api.deleted, balance)
+        await message(text="/paid")
+        self.assertEqual(api.deleted, balance + paid)
+        self.assertEqual(len(db.debts(chat)), len(shares) - 1)
 
     async def test_group_messages_update_people_without_changing_the_split(self):
         api, db, scanner, message, press = await self.connected_group()
@@ -226,6 +309,8 @@ class GroupFlowTest(IsolatedAsyncioTestCase):
         await press(OWNER, "save")
         self.assert_mentions(api, OWNER, FRIEND)
         self.assertEqual(db.debts(CHAT["id"]), [(FRIEND["id"], OWNER["id"], 27250)])
+        self.assertTrue(all(m["text"].endswith("#деньги") for m in api.replies[1:]))
+        self.assertEqual(api.deleted, [])
         await message(text="/balance@split_test_bot")
         self.assertIn("Лёша → Маша", api.last["text"])
         self.assert_mentions(api, OWNER, FRIEND)
@@ -253,18 +338,25 @@ class GroupFlowTest(IsolatedAsyncioTestCase):
         self.assert_mentions(api, OWNER, FRIEND)
         self.assertIn("Такси до дома", api.last["text"])
         self.assertEqual(db.debts(chat), [(FRIEND["id"], OWNER["id"], 60025)])
+        self.assertTrue(all(m["text"].endswith("#деньги") for m in api.replies[1:]))
         await message(text="/balance@split_test_bot")
+        balance = api.last["message_id"]
         self.assert_mentions(api, OWNER, FRIEND)
         self.assertIn("Лёша → Маша", api.last["text"])
         self.assertIn("600,25", api.last["text"])
         await message(text="/paid@split_test_bot")
+        paid = api.last["message_id"]
         await press(FRIEND, "paid", FRIEND["id"])
         self.assertEqual(db.debts(chat), [(FRIEND["id"], OWNER["id"], 60025)])
         await press(OWNER, "paid", FRIEND["id"])
         self.assertEqual(db.debts(chat), [])
+        self.assertNotIn("#деньги", api.last["text"])
         await message(text="/balance@split_test_bot")
         self.assertIn("Долгов нет", api.last["text"])
         self.assert_mentions(api)
+        self.assertEqual(api.deleted, [balance])
+        await message(text="/paid", sender=FRIEND)
+        self.assertEqual(api.deleted, [balance, paid])
         scanner.scan.assert_not_called()
 
     async def test_only_selected_people_are_mentioned_outside_expense_title(self):
