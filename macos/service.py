@@ -4,10 +4,11 @@ import logging
 import os
 import sys
 import time
+from contextlib import suppress
 
 from pathlib import Path
 
-from telegram import LinkPreviewOptions, Update
+from telegram import BotCommand, BotCommandScopeChat, LinkPreviewOptions, MessageEntity, Update
 from telegram.error import Conflict, InvalidToken, TelegramError
 from telegram.ext import (
     ApplicationHandlerStop, CommandHandler, Defaults, ExtBot, TypeHandler, filters,
@@ -18,6 +19,55 @@ from receiptbot.ledger import Ledger
 from receiptbot.replies import delete_user_command, reply_to_command
 from .connect import DATA, claim, owner, write_file
 from .secret import read_token
+
+
+GROUP_MENU = (
+    BotCommand("app", "Открыть Collector · чеки, расходы и баланс"),
+    BotCommand("expense", "Добавить расход без чека"),
+    BotCommand("check", "Разделить чек по фотографии"),
+    BotCommand("balance", "Посмотреть долги"),
+    BotCommand("paid", "Подтвердить получение перевода"),
+    BotCommand("join", "Добавиться в список участников"),
+    BotCommand("start", "Начать работу"),
+    BotCommand("help", "Как пользоваться ботом"),
+)
+
+
+async def ensure_group_menu(bot, chat_id):
+    """Keep custom menus and other chats intact. Menu failures must not break pairing."""
+    scope = BotCommandScopeChat(chat_id)
+    with suppress(TelegramError):
+        if not await bot.get_my_commands(scope=scope):
+            await bot.set_my_commands(GROUP_MENU, scope=scope)
+
+
+async def setup_hint(update, context, allowed):
+    """Explain opt-in without persisting an unlinked chat or processing its contents."""
+    msg, chat, user = update.message, update.effective_chat, update.effective_user
+    if (not msg or not chat or chat.type not in ("group", "supergroup") or not user
+            or not msg.text or not msg.entities or msg.entities[0].offset != 0
+            or msg.entities[0].type != MessageEntity.BOT_COMMAND):
+        return
+    command, _, target = msg.parse_entity(msg.entities[0]).casefold().partition("@")
+    if command not in ("/start", "/app", "/connect", "/check", "/expense", "/balance", "/help",
+                       "/paid", "/join", "/total", "/item", "/remind", "/id", "/stats"):
+        return
+    bot = context.bot
+    if target and target != bot.username.casefold():
+        return
+    anonymous = bool(msg.sender_chat and msg.sender_chat.id == chat.id)
+    if (user.is_bot or msg.sender_chat) and not anonymous:
+        return
+    # Avoid replying to other bots' unaddressed commands in unfamiliar groups.
+    if not target and user.id not in allowed and command != "/connect":
+        return
+    if anonymous:
+        hint = "Не могу определить отправителя. Владелец бота должен написать с личного профиля"
+    elif user.id in allowed:
+        hint = "Чтобы подключить эту группу, отправь отдельным сообщением"
+    else:
+        hint = "Подключить группу может владелец бота. Попросите его отправить здесь"
+    await msg.reply_text(f"Группа ещё не подключена. {hint} /connect@{bot.username}")
 
 
 def status(state, bot=None):
@@ -111,7 +161,10 @@ def add_pairing(app, allowed, expected, *, expected_id=None):
         if (chat.type not in ("group", "supergroup") or chat.id >= 0 or not user or user.is_bot
                 or user.id not in allowed or user.id != owner(bot.id) or update.message.sender_chat):
             return
-        command = update.message.text.split()[0].split("@")[0].lower()
+        command, addressed, target = update.message.text.split()[0].casefold().partition("@")
+        if (command not in ("/start", "/connect", "/disconnect")
+                or (addressed and target != bot.username.casefold())):
+            return
         if (command == "/start" and context.args != ["split"]) or (command != "/start" and context.args):
             return
         groups = {c for c in allowed if c < 0}
@@ -145,10 +198,15 @@ def add_pairing(app, allowed, expected, *, expected_id=None):
         await reply_to_command(app.bot_data["receipt_bot"].ledger, update, context, command[1:], text)
         if was_connected or chat.id in allowed:
             await delete_user_command(update, context)
+        if not disconnect and chat.id in allowed and getattr(app.bot_data["receipt_bot"], "mini", None):
+            await ensure_group_menu(bot, chat.id)
         raise ApplicationHandlerStop
 
     async def guard(update, context):
         if not update.effective_chat or update.effective_chat.id not in allowed:
+            if isinstance(update, Update) and allowed:
+                with suppress(TelegramError):
+                    await setup_hint(update, context, allowed)
             raise ApplicationHandlerStop
 
     app.post_init = ready

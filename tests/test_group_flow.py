@@ -34,6 +34,7 @@ class OfflineTelegram(BaseRequest):
         self.replies = []
         self.deleted = []
         self.can_delete = False
+        self.menus = {}
 
     async def shutdown(self):
         pass
@@ -43,7 +44,15 @@ class OfflineTelegram(BaseRequest):
         self.requests.append(endpoint)
         if endpoint == "receipt.jpg":
             return 200, b"photo"
-        if endpoint == "getChatMember":
+        if endpoint in ("getMyCommands", "setMyCommands"):
+            p = request_data.parameters
+            assert p["scope"] == {"type": "chat", "chat_id": CHAT["id"]}
+            if endpoint == "getMyCommands":
+                result = self.menus.get(CHAT["id"], [])
+            else:
+                self.menus[CHAT["id"]] = p["commands"]
+                result = True
+        elif endpoint == "getChatMember":
             assert request_data.parameters["user_id"] == BOT["id"]
             result = dict(status="member", user=BOT)
             if self.can_delete:
@@ -111,7 +120,7 @@ class GroupFlowTest(IsolatedAsyncioTestCase):
             self.assertTrue(all(link.offset >= len(msg.text[:end].encode("utf-16-le")) // 2
                                 for link in links))
 
-    async def connected_group(self):
+    async def connected_group(self, *, connect_now=True):
         root = Path(self.enterContext(TemporaryDirectory()))
         for module in (service, connect):
             self.enterContext(patch.object(module, "DATA", root))
@@ -148,9 +157,43 @@ class GroupFlowTest(IsolatedAsyncioTestCase):
             cb = {"id": str(n), "from": user, "chat_instance": "77", "message": api.last, "data": data}
             await app.process_update(Update.de_json(dict(update_id=n, callback_query=cb), client))
 
-        await message(text="/connect@split_test_bot")
-        self.assertIn(CHAT["id"], allowed)
+        if connect_now:
+            await message(text="/connect@split_test_bot")
+            self.assertIn(CHAT["id"], allowed)
         return api, db, scanner, message, press
+
+    async def test_unlinked_group_gets_setup_help_without_access_or_recording_people(self):
+        api, db, scanner, message, _ = await self.connected_group(connect_now=False)
+        chat = CHAT["id"]
+        for command in ("/app@split_test_bot", "/start", "/help@split_test_bot", "/balance@split_test_bot",
+                        "/connect@split_test_bot лишнее", "/expense 1200 Такси"):
+            before = len(api.replies)
+            await message(text=command)
+            self.assertEqual(len(api.replies), before + 1, command)
+            self.assertIn("/connect@split_test_bot", api.last["text"])
+            self.assertNotIn("reply_markup", api.last)
+        await message(sender=FRIEND, text="/connect@split_test_bot")
+        self.assertIn("владел", api.last["text"].lower())
+        self.assertNotIn(OWNER["first_name"], api.last["text"])
+        await message(sender=BOT, sender_chat=CHAT, text="/connect@split_test_bot")
+        self.assertIn("личн", api.last["text"].lower())
+        before = len(api.replies)
+        await message(text="Привет")
+        await message(text="/connect@another_bot")
+        await message(text="/app@split_test_bot", edited=True)
+        await message(sender=BOT, text="/connect@split_test_bot")
+        await message(photo=[dict(FILE, width=80, height=80)])
+        self.assertEqual(len(api.replies), before)
+        self.assertNotIn(chat, self.app.bot_data["receipt_bot"].allowed)
+        self.assertFalse(service.groups_file(BOT["id"]).exists())
+        self.assertEqual(db.members(chat), {})
+        self.assertEqual(db.version(chat), 0)
+        self.assertFalse(api.deleted)
+        scanner.scan.assert_not_called()
+        await message(text="/connect@split_test_bot")
+        self.assertIn("Группа подключена", api.last["text"])
+        await message(text="/balance@split_test_bot")
+        self.assertIn("Долгов нет", api.last["text"])
 
     async def test_collector_group_and_private_launch(self):
         from aiohttp.web import TCPSite
@@ -160,6 +203,7 @@ class GroupFlowTest(IsolatedAsyncioTestCase):
             with patch.dict("os.environ", COLLECTOR_URL="https://example.org", COLLECTOR_CHAT=str(CHAT["id"])):
                 api, db, _, message, _ = await self.connected_group()
         self.addAsyncCleanup(self.app.post_stop, self.app)
+        self.assertIn("app", [c["command"] for c in api.menus[CHAT["id"]]])
         await message(sender=FRIEND, text="/app@split_test_bot")
         button = api.last["reply_markup"]["inline_keyboard"][0][0]
         mini = self.app.bot_data["receipt_bot"].mini
@@ -183,6 +227,10 @@ class GroupFlowTest(IsolatedAsyncioTestCase):
         with patch.dict(CHAT, id=-81, title="Поездка"), patch.dict(BOT, has_main_web_app=True):
             await message(text="/connect")
             self.assertIn("/app@split_test_bot", api.last["text"])
+            self.assertEqual(api.menus[-81], api.menus[-77])
+            self.assertEqual(api.requests.count("setMyCommands"), 2)
+            await message(text="/connect")
+            self.assertEqual(api.requests.count("setMyCommands"), 2)
             await message(text="/app@split_test_bot")
             other = api.last["reply_markup"]["inline_keyboard"][0][0]["url"]
             self.assertEqual(other, "https://t.me/split_test_bot?startapp=group_" + mini.key(-81))

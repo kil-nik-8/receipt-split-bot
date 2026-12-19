@@ -21,7 +21,7 @@ class MacServiceTest(unittest.IsolatedAsyncioTestCase):
         self.bot = S(id=123, username="my_test_bot",
                      get_webhook_info=AsyncMock(return_value=S(url="")))
         self.app = S(bot=self.bot, stop_running=Mock(), add_handler=Mock(),
-                     bot_data={"receipt_bot": Mock()})
+                     bot_data={"receipt_bot": Mock(mini=None)})
         self.allowed = set()
         service.add_pairing(self.app, self.allowed, "my_test_bot")
         self.start, self.group, self.guard = [c.args[0] for c in self.app.add_handler.call_args_list]
@@ -127,6 +127,14 @@ class MacServiceTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ApplicationHandlerStop):
                 await self.group.callback(*self.group_command("/connect"))
         self.assertEqual(self.allowed, {44})
+
+    async def test_malformed_group_command_cannot_authorize_a_chat(self):
+        self.assertTrue(connect.claim(connect.pairing_key(123), 123, 44))
+        await self.app.post_init(self.app)
+        for text in ("/disconnect.", "/start.", "/connect.", "/connect@", "/start@my_test_bot:", "/connect@other_bot"):
+            await self.group.callback(*self.group_command(text))
+            self.assertEqual(self.allowed, {44}, text)
+            self.assertFalse(service.groups_file(123).exists())
 
     def test_group_command_dispatch(self):
         def update(text, key="message"):
