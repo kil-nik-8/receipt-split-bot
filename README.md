@@ -48,6 +48,8 @@ python -m receiptbot.v2_bot
 
 Для продакшена за `nginx` оставь `SERVE_STATIC=0` и используй обновлённый [deploy/collector.nginx](deploy/collector.nginx).
 
+Полный пошаговый runbook для раскатки ветки на существующий Ubuntu VPS (подходит для выполнения агентом): [deploy/DEPLOY_V2.md](deploy/DEPLOY_V2.md).
+
 ## Тесты
 
 ```bash
