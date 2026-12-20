@@ -228,6 +228,13 @@ class FnsClient:
         quota_consume: Callable[[str], None] | None = None,
     ) -> FnsClient:
         token = os.getenv("PROVERKACHEKA_TOKEN", "").strip()
+        if not token and (cred_dir := os.getenv("CREDENTIALS_DIRECTORY")):
+            cred_path = Path(cred_dir) / "proverkacheka_token"
+            if cred_path.is_file():
+                try:
+                    token = cred_path.read_text(encoding="utf-8").strip()
+                except OSError:
+                    token = ""
         if not token:
             token_file = os.getenv("PROVERKACHEKA_TOKEN_FILE", "").strip()
             if not token_file:

@@ -343,8 +343,12 @@ def main() -> None:
     logging.getLogger("httpcore").setLevel(logging.WARNING)
 
     token = os.getenv("BOT_TOKEN", "").strip()
+    if not token and (cred_dir := os.getenv("CREDENTIALS_DIRECTORY")):
+        cred_path = Path(cred_dir) / "bot_token"
+        if cred_path.is_file():
+            token = cred_path.read_text(encoding="ascii").strip()
     if not token:
-        raise SystemExit("Задай BOT_TOKEN в переменных окружения.")
+        raise SystemExit("Задай BOT_TOKEN или LoadCredential=bot_token.")
     db_path = os.getenv("DB_PATH", "data/collector.sqlite3")
     photo_dir = os.getenv("PHOTO_DIR", "data/photos")
     public_url = os.getenv("COLLECTOR_URL", "").strip() or None
