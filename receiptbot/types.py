@@ -9,6 +9,7 @@ class Item:
     quantity: int | None = None
     unit_price: int | None = None
     issue: str | None = field(default=None, compare=False)
+    note: str | None = field(default=None, compare=False)
 
     def display_price(self) -> str:
         if self.amount == 0:
@@ -25,6 +26,11 @@ class Receipt:
     qr_total: int | None = None
     receipt_id: str | None = None
     skipped: tuple[str, ...] = ()
+    title: str | None = None
+    date: str | None = None
+    source: str = "ocr"
+    dropped: tuple[Item, ...] = ()
+    discount: int = 0
 
     @property
     def subtotal(self) -> int:

@@ -2,969 +2,2025 @@
 'use strict';
 
 const tg = window.Telegram?.WebApp;
-const launch = new URLSearchParams(location.search).get('launch') || tg?.initDataUnsafe?.start_param || '';
+const launchParam = new URLSearchParams(location.search).get('launch') || tg?.initDataUnsafe?.start_param || '';
 const root = document.getElementById('collector-mini');
 const stage = root.querySelector('#collector-screen');
-const status = root.querySelector('#collector-status');
-let state = null;
-let names = new Map();
-let ids = [];
+const statusEl = root.querySelector('#collector-status');
+
+let sessionToken = null;
+let meUser = null;
+let botUsername = '';
+let rooms = [];
+let orphanDrafts = [];
+let roomState = null; // { room, myMemberId, members, bills, settlements, balances }
+let memberMap = new Map();
 let stack = [];
+let busy = false;
+let devMode = false;
+let picker = null;
+const DEV_USERS = [
+  {id: 1001, name: 'Артём'},
+  {id: 1002, name: 'Борис'},
+  {id: 1003, name: 'Вика'},
+];
+const DEV_FRAMES = [
+  ['iphone', 'iPhone 390×844'],
+  ['tg', 'TG Mac 390×680'],
+  ['small', 'Узкий 360×740'],
+  ['full', 'Full'],
+];
+let devFrame = (() => {
+  try { return localStorage.getItem('collector_dev_frame') || 'iphone'; } catch { return 'iphone'; }
+})();
 let polling = null;
 let lastRefresh = 0;
-let picker = null;
-let busy = false;
-let appearance = tg?.colorScheme || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+let roomStream = null;
+let streamRoomId = null;
+let streamSyncTimer = null;
+let claimSeq = 0;
+const pendingClaims = new Map(); // `${billId}:${itemId}:${memberId}` -> {seq, billId, itemId, memberId, weight}
+
+let appearance = (() => {
+  try {
+    const saved = localStorage.getItem('collector_theme');
+    if (saved === 'dark' || saved === 'light') return saved;
+  } catch {}
+  return tg?.colorScheme || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+})();
+
 const route = () => stack.at(-1);
-const bill = id => state.drafts.find(b => b.id === id);
-const owner = b => b.owner === state.me;
-const name = id => names.get(id) || 'Участник ' + Number(id);
-const me = id => id === state.me ? 'Вы' : name(id);
-const label = id => name(id) + (id === state.me ? ' · Вы' : '');
-const paidBy = id => id === state.me ? 'Платили вы' : 'Плательщик — ' + name(id);
-const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({
-  '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'
-})[c]);
-const money = v => (v/100).toLocaleString('ru-RU', {
-  minimumFractionDigits:v%100 ? 2 : 0, maximumFractionDigits:2
-}) + ' ₽';
-const fieldAmount = n => n == null ? '' : (n/100).toFixed(n%100 ? 2 : 0).replace('.',',');
-const sum = rows => rows.reduce((v,r) => v + r.amount, 0);
-const sorted = users => [...new Set(users)].sort((a,b) => a-b);
-const toggle = (list,id) => list.includes(id) ? list.filter(i => i !== id) : [...list,id];
-const ownFirst = () => [state.me,...ids.filter(i => i !== state.me)];
-const hasDebt = b => Object.entries(b.shares).some(([id,n]) => Number(id) !== b.owner && n > 0);
-function parse(value) {
-  const match = /^(\d{1,8}|\d{1,3}(?: \d{3}){1,2})(?:[,.](\d{1,2}))?(?: ?₽)?$/.exec(
-    value.trim().replace(/[\u00a0\u202f]/g,' '));
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]);
+const money = v => (v / 100).toLocaleString('ru-RU', {
+  minimumFractionDigits: v % 100 ? 2 : 0, maximumFractionDigits: 2,
+}) + '\u00a0₽';
+const fieldAmount = n => n == null ? '' : (n / 100).toFixed(n % 100 ? 2 : 0).replace('.', ',');
+const sum = arr => arr.reduce((a, b) => a + b, 0);
+
+function parseRubles(value, {allowZero = false, allowNegative = false} = {}) {
+  const s = String(value ?? '').trim().replace(/[\u00a0\u202f]/g, ' ').replace(/₽/g, '').trim();
+  if (!s) return null;
+  const match = /^(-)?(\d{1,8}|\d{1,3}(?: \d{3}){1,2})(?:[,.](\d{1,2}))?$/.exec(s);
   if (!match) return null;
-  const rubles = match[1].replace(/ /g,'');
-  if (rubles.length > 8) return null;
-  return Number(rubles) * 100 + Number((match[2] || '').padEnd(2,'0'));
+  if (match[1] && !allowNegative) return null;
+  const rub = match[2].replace(/ /g, '');
+  if (rub.length > 8) return null;
+  const kop = Number(rub) * 100 + Number((match[3] || '').padEnd(2, '0'));
+  if (!allowZero && kop === 0) return null;
+  return match[1] ? -kop : kop;
 }
-// Only the input preview needs this split. Saved shares always come from the bot.
-function split(n,people) {
-  if (!n || !people.length) return {};
-  const users = sorted(people);
-  const base = Math.floor(n / users.length);
-  return Object.fromEntries(users.map((id,i) => [id, base + (i < n % users.length ? 1 : 0)]));
+
+function splitWeightedLocal(amount, weights) {
+  const entries = Object.entries(weights)
+    .map(([k, w]) => [Number(k), Math.max(0, Math.floor(Number(w) || 0))])
+    .filter(([, w]) => w > 0)
+    .sort((a, b) => a[0] - b[0]);
+  if (!entries.length || !amount) return {};
+  const sign = amount < 0 ? -1 : 1;
+  const abs = Math.abs(amount);
+  const totalW = entries.reduce((acc, [, w]) => acc + w, 0);
+  const out = {};
+  const rems = [];
+  let assigned = 0;
+  for (const [id, w] of entries) {
+    const num = abs * w;
+    const base = Math.floor(num / totalW);
+    out[id] = base;
+    assigned += base;
+    rems.push({id, rem: num % totalW});
+  }
+  rems.sort((a, b) => b.rem - a.rem || a.id - b.id);
+  for (let i = 0; i < abs - assigned; i++) out[rems[i].id] += 1;
+  for (const k of Object.keys(out)) out[k] *= sign;
+  return out;
 }
-function nonce() {
-  if (crypto.randomUUID) return crypto.randomUUID();
-  const bytes = crypto.getRandomValues(new Uint8Array(16));
-  bytes[6] = (bytes[6] & 15) | 64;
-  bytes[8] = (bytes[8] & 63) | 128;
-  return Array.from(bytes,(n,i) => ([4,6,8,10].includes(i)?'-':'') + n.toString(16).padStart(2,'0')).join('');
-}
-function date(seconds) {
-  const d = new Date(seconds * 1000), now = new Date(), y = new Date();
+
+function formatDate(ts) {
+  const d = new Date(ts * 1000), now = new Date(), y = new Date();
   y.setDate(now.getDate() - 1);
   if (d.toDateString() === now.toDateString()) return 'Сегодня';
   if (d.toDateString() === y.toDateString()) return 'Вчера';
-  return d.toLocaleDateString('ru-RU',{day:'numeric',month:'short',year:d.getFullYear()===now.getFullYear()?undefined:'numeric'});
-}
-function balance(after = null) {
-  const pairs = new Map();
-  for (const d of state.debts) {
-    if (d.to === state.me) pairs.set(d.from, d.amount);
-    if (d.from === state.me) pairs.set(d.to, -d.amount);
-  }
-  if (after) {
-    for (const [user,part] of Object.entries(after)) {
-      const id = Number(user);
-      if (id !== state.me) pairs.set(id,(pairs.get(id)||0)+part);
-    }
-  }
-  let incoming = 0, outgoing = 0;
-  for (const n of pairs.values()) {
-    if (n > 0) incoming += n;
-    else outgoing -= n;
-  }
-  return {incoming,outgoing,net:incoming-outgoing};
+  return d.toLocaleDateString('ru-RU', {day:'numeric', month:'short', year: d.getFullYear() === now.getFullYear() ? undefined : 'numeric'});
 }
 
-const icon = (id,size=20) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-  stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ci-${id}"/></svg>`;
-function avatar(id) {
-  const initials=name(id).trim().split(/\s+/).slice(0,2).map(word=>[...word][0]||'').join('').toUpperCase();
-  return `<span class="avatar a${Number(id)%5}" aria-hidden="true">${esc(initials)}</span>`;
+function member(id) {
+  return memberMap.get(Number(id)) || {id: Number(id), name: 'Участник', isGuest: false, sbp: {phone:'', bank:'', note:''}};
 }
-const disc = (id,color='',size=22) => `<span class="disc ${color}">${icon(id,size)}</span>`;
-const chevron = `<span class="arrow">${icon('ChevronRight',16)}</span>`;
-const button = (cmd,content,cls='',attrs='') => `<button type="button" class="${cls}" data-act="${esc(cmd)}" ${attrs}>${content}</button>`;
-const circle = (cmd,id,text) => button(cmd,icon(id),'iconbtn',`aria-label="${esc(text)}"`);
-const amount = n => `<span class="money amount">${n==null?'—':money(n)}</span>`;
-const nameLine = (title,sub='') => `<span class="vbox grow"><span class="rowname">${esc(title)}</span>${sub?`<small>${esc(sub)}</small>`:''}</span>`;
-function row(leading,title,sub,tail,act='',attrs='') {
-  const content = leading + `<span class="rowbody">${nameLine(title,sub)}${tail}</span>`;
-  return act ? button(act,content,'row',attrs) : `<div class="row">${content}</div>`;
+const memberName = id => member(id).name;
+const memberLabel = id => {
+  const m = member(id);
+  if (roomState && m.id === roomState.myMemberId) return m.name + ' (вы)';
+  return m.isGuest ? m.name + ' (гость)' : m.name;
+};
+const memberShort = id => (roomState && Number(id) === roomState.myMemberId) ? 'Вы' : memberName(id);
+const orderedMembers = () => {
+  if (!roomState) return [];
+  const meId = roomState.myMemberId;
+  return [...roomState.members].sort((a, b) => (a.id === meId ? -1 : b.id === meId ? 1 : a.id - b.id));
+};
+const billById = id => roomState?.bills.find(b => b.id === id) || orphanDrafts.find(b => b.id === id) || null;
+
+// ── UI primitives ────────────────────────────────────────────────────────
+const icon = (id, size = 20) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ci-${id}"/></svg>`;
+function avatar(id, customName) {
+  const text = (customName ?? memberName(id)).trim();
+  const initials = text.split(/\s+/).slice(0, 2).map(w => [...w][0] || '').join('').toUpperCase() || '?';
+  return `<span class="avatar a${Math.abs(Number(id) || 0) % 5}" aria-hidden="true">${esc(initials)}</span>`;
 }
-const heading = (title,link='',act='') => `<div class="heading"><h2>${esc(title)}</h2>${link?button(act,link):''}</div>`;
-const section = (content,extra='') => `<div class="sheet ${extra}">${content}</div>`;
-const check = on => `<span class="check ${on?'on':''}">${on?icon('Check',16):''}</span>`;
-const pressed = on => `aria-pressed="${!!on}"`;
-const action = (act,title,id='',cls='primary') => button(act,(id?icon(id):'')+esc(title),'action '+cls);
-const goButton = (...args) => `<div class="actions">${action(...args)}</div>`;
-const segments = (key,choices,selected) => `<div class="segments">${choices.map((v,i)=>button(key+':'+i,esc(v),'',pressed(selected===i))).join('')}</div>`;
+const disc = (id, color = '', size = 22) => `<span class="disc ${color}">${icon(id, size)}</span>`;
+const chevron = `<span class="arrow">${icon('ChevronRight', 16)}</span>`;
+const btn = (cmd, content, cls = '', attrs = '') => `<button type="button" class="${cls}" data-act="${esc(cmd)}" ${attrs}>${content}</button>`;
+const circle = (cmd, ic, label) => btn(cmd, icon(ic), 'iconbtn', `aria-label="${esc(label)}"`);
+const amountSpan = n => `<span class="money amount">${n == null ? '—' : money(n)}</span>`;
+const nameLine = (title, sub = '') => `<span class="vbox grow"><span class="rowname">${esc(title)}</span>${sub ? `<small>${sub}</small>` : ''}</span>`;
+function row(leading, title, sub, tail, act = '', attrs = '') {
+  const content = leading + `<span class="rowbody">${nameLine(title, sub)}${tail}</span>`;
+  return act ? btn(act, content, 'row', attrs) : `<div class="row">${content}</div>`;
+}
+const heading = (title, link = '', act = '') => `<div class="heading"><h2>${esc(title)}</h2>${link ? btn(act, link) : ''}</div>`;
+const section = (content, extra = '') => `<div class="sheet ${extra}">${content}</div>`;
+const check = on => `<span class="check ${on ? 'on' : ''}">${on ? icon('Check', 16) : ''}</span>`;
+const action = (act, title, ic = '', cls = 'primary') => btn(act, (ic ? icon(ic) : '') + esc(title), 'action ' + cls);
+const goBtn = (...args) => `<div class="actions">${action(...args)}</div>`;
+const segments = (key, choices, selected) => `<div class="segments">${choices.map((v, i) => btn(key + ':' + i, esc(v), '', `aria-pressed="${selected === i}"`)).join('')}</div>`;
 const info = str => `<div class="notice section">${esc(str)}</div>`;
-const note = str => `<p class="sm safe-note">${esc(str)}</p>`;
 const empty = str => `<div class="empty">${esc(str)}</div>`;
 const errorBox = '<div class="err" role="alert"></div>';
-const missingFriends = () => ids.length > 1 ? '' : info('Попросите друзей отправить /join в группе, затем заново откройте форму.');
-const nav = [['home','House','Главная'],['bills','ReceiptText','Чеки'],['balance','Wallet','Баланс'],['history','History','История']];
-const logo = `<svg width="33" height="33" viewBox="0 0 36 36" aria-hidden="true">
-<rect x="1" y="1" width="34" height="34" rx="11" fill="#4856f4"/>
-<path d="M25.5 9.6 20.7 15l-6.1 1-3.5 5.3L7 18.5 13 9Z" fill="#b9ff9d"/>
-<path d="m7 18.5 5.7-8.6 4.7 7.3 7.8.1-5.8 9.1h-7Z" fill="white"/>
-<path d="m17.4 17.2 7.8.1 3.9-5.8h-7.9Z" fill="#a5baff"/></svg>`;
-function header(title,inside) {
-  if (route().view==='groups') {
-    return `<header class="bar">${inside?circle('back','ArrowLeft','Назад'):logo}
-      <h1 class="grow">${esc(title)}</h1>${circle('groups','RotateCcw','Обновить список групп')}</header>`;
+
+const logo = '';
+
+const navItems = [['home','House','Главная'],['balance','Wallet','Баланс'],['history','History','История']];
+
+// ── State & Networking ───────────────────────────────────────────────────
+class ApiErr extends Error {
+  constructor(code, message) { super(message); this.code = code; }
+}
+
+function recomputeLocalBill(b) {
+  if (!b || b.splitMode !== 'items') return;
+  const paid = b.items.filter(i => i.amount > 0);
+  let unclaimed = 0, unclaimedAmt = 0;
+  const localShares = {};
+  for (const it of paid) {
+    if (!it.claims.length) { unclaimed++; unclaimedAmt += it.amount; continue; }
+    const parts = splitWeightedLocal(it.amount, Object.fromEntries(it.claims.map(c => [c.memberId, c.weight])));
+    for (const [m, v] of Object.entries(parts)) localShares[m] = (localShares[m] || 0) + v;
+  }
+  b.unclaimedCount = unclaimed;
+  b.unclaimedAmount = unclaimedAmt;
+  b.shares = localShares;
+}
+
+function overlayPendingClaims(b) {
+  if (!b || !pendingClaims.size) return;
+  let touched = false;
+  for (const entry of pendingClaims.values()) {
+    if (entry.billId !== b.id) continue;
+    const item = b.items.find(i => i.id === entry.itemId);
+    if (!item || item.amount <= 0) continue;
+    const idx = item.claims.findIndex(c => c.memberId === entry.memberId);
+    if (entry.weight <= 0) {
+      if (idx >= 0) item.claims.splice(idx, 1);
+    } else if (idx >= 0) {
+      item.claims[idx].weight = entry.weight;
+    } else {
+      item.claims.push({memberId: entry.memberId, weight: entry.weight});
+    }
+    touched = true;
+  }
+  if (touched) recomputeLocalBill(b);
+}
+
+function applyRoomState(data) {
+  if (data.rooms) rooms = data.rooms;
+  if (data.orphanDrafts) orphanDrafts = data.orphanDrafts;
+  if (data.room && data.members) {
+    roomState = {
+      room: data.room,
+      myMemberId: data.myMemberId,
+      members: data.members,
+      bills: data.bills || [],
+      settlements: data.settlements || [],
+      balances: data.balances || {net: {}, debts: [], simplified: true, pendingSettlements: []},
+    };
+    roomState.bills.forEach(overlayPendingClaims);
+    memberMap = new Map(roomState.members.map(m => [m.id, m]));
+    connectStream(data.room.id);
+    // Keep rooms list summary in sync
+    const idx = rooms.findIndex(r => r.id === data.room.id);
+    const myNet = Number(roomState.balances.net[String(roomState.myMemberId)] || 0);
+    const summary = {
+      id: data.room.id,
+      title: data.room.title,
+      inviteCode: data.room.inviteCode,
+      simplifyDebts: data.room.simplifyDebts,
+      linkedChatId: data.room.linkedChatId,
+      memberCount: roomState.members.length,
+      draftCount: roomState.bills.filter(b => b.status === 'draft').length,
+      myMemberId: roomState.myMemberId,
+      myNet,
+    };
+    if (idx >= 0) rooms[idx] = summary; else rooms.unshift(summary);
+  } else if (data.bill && roomState && data.bill.roomId === roomState.room.id) {
+    overlayPendingClaims(data.bill);
+    const i = roomState.bills.findIndex(b => b.id === data.bill.id);
+    if (i >= 0) roomState.bills[i] = data.bill; else roomState.bills.unshift(data.bill);
+    if (data.balances) roomState.balances = data.balances;
+  } else if (data.bill && data.bill.roomId == null) {
+    const i = orphanDrafts.findIndex(b => b.id === data.bill.id);
+    if (i >= 0) orphanDrafts[i] = data.bill; else orphanDrafts.unshift(data.bill);
+  }
+}
+
+async function apiFetch(path, {method = 'GET', body = null, rawBody = null, contentType = null, headers = {}, signal = null, timeout = 30000} = {}) {
+  const ctrl = signal ? null : new AbortController();
+  const timer = setTimeout(() => ctrl?.abort(), timeout);
+  try {
+    const reqHeaders = {...headers};
+    if (sessionToken) reqHeaders['Authorization'] = 'Bearer ' + sessionToken;
+    else if (tg?.initData) reqHeaders['X-Telegram-Init-Data'] = tg.initData;
+    if (body !== null) reqHeaders['Content-Type'] = 'application/json';
+    else if (contentType) reqHeaders['Content-Type'] = contentType;
+
+    const resp = await fetch(path, {
+      method,
+      cache: 'no-store',
+      credentials: 'same-origin',
+      signal: signal || ctrl?.signal,
+      headers: reqHeaders,
+      body: body !== null ? JSON.stringify(body) : rawBody,
+    });
+
+    if (!resp.ok) {
+      const errData = await resp.json().catch(() => ({}));
+      throw new ApiErr(resp.status, errData.error || 'Не удалось выполнить запрос.');
+    }
+    if (path.endsWith('/photo')) return await resp.blob();
+    return await resp.json();
+  } catch (err) {
+    if (err instanceof ApiErr) throw err;
+    throw new ApiErr(0, 'Нет ответа от сервера. Проверьте соединение.');
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function notify(text) {
+  clearTimeout(notify.t);
+  statusEl.textContent = text;
+  if (text) notify.t = setTimeout(() => { statusEl.textContent = ''; }, 3600);
+}
+
+function warn(text) {
+  const box = stage.querySelector('.err');
+  if (box) { box.textContent = text; box.scrollIntoView({block:'nearest'}); }
+  else notify(text);
+}
+
+function copyText(text, okMsg = 'Скопировано') {
+  if (navigator.clipboard?.writeText) {
+    navigator.clipboard.writeText(text).then(() => notify(okMsg)).catch(() => fallbackCopy(text, okMsg));
+  } else fallbackCopy(text, okMsg);
+}
+function fallbackCopy(text, okMsg) {
+  const ta = document.createElement('textarea');
+  ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+  document.body.appendChild(ta); ta.select();
+  try { document.execCommand('copy'); notify(okMsg); } catch { notify('Не удалось скопировать'); }
+  ta.remove();
+}
+
+function applyTheme() {
+  root.dataset.theme = appearance;
+  document.documentElement.dataset.theme = appearance;
+  try { localStorage.setItem('collector_theme', appearance); } catch {}
+}
+
+function setBusy(next) {
+  busy = next;
+  stage.setAttribute('aria-busy', String(next));
+}
+
+function myBalanceSummary() {
+  if (!roomState) return {incoming: 0, outgoing: 0, net: 0};
+  const meId = roomState.myMemberId;
+  let incoming = 0, outgoing = 0;
+  for (const d of roomState.balances.debts) {
+    if (d.to === meId) incoming += d.amount;
+    if (d.from === meId) outgoing += d.amount;
+  }
+  return {incoming, outgoing, net: incoming - outgoing};
+}
+
+// ── Screens ──────────────────────────────────────────────────────────────
+function header(title, inside) {
+  const p = route();
+  if (p.view === 'rooms' || p.view === 'invite' || !roomState) {
+    const sub = p.view === 'invite' ? 'Приглашение' : 'Ваши комнаты';
+    return `<header class="bar"><div class="brand">${logo}<div class="vbox grow"><h1>Collector</h1><small>${sub}</small></div></div>
+      ${circle('sbp', 'CreditCard', 'Мои реквизиты СБП')}</header>`;
   }
   if (inside) {
-    const right = route().view==='bill' ? circle('refresh','RotateCcw','Обновить чек') :
-      (route().view==='edit' && route().photo ? circle('photo','Image','Посмотреть фото') : '');
-    return `<header class="bar">${circle('back','ArrowLeft','Назад')}<div class="vbox grow">
-      <h1>${esc(title)}</h1><small class="cut">${esc(state.groupLabel)}</small></div>${right}</header>`;
+    let right = '';
+    if (p.view === 'bill') right = circle('refreshBill', 'RotateCcw', 'Обновить');
+    else if (p.view === 'edit' && p.hasPhoto) right = circle('photo', 'Image', 'Оригинал чека');
+    return `<header class="bar">${circle('back', 'ArrowLeft', 'Назад')}<div class="vbox grow">
+      <h1>${esc(title)}</h1><small class="cut">${esc(roomState?.room.title || 'Collector')}</small></div>${right}</header>`;
   }
-  const dark=appearance==='dark';
-  const switcher=button('groups',`<span class="cut">${esc(state.groupLabel)}</span>${icon('ChevronRight',15)}`,
-    'switcher',`aria-label="Выбрать группу. Текущая группа — ${esc(state.groupLabel)}"`);
+  const switcher = btn('openRooms', `<span class="cut">${esc(roomState.room.title)}</span>${icon('ChevronRight', 15)}`, 'switcher');
   return `<header class="bar"><div class="brand">${logo}<div class="vbox grow"><h1>${esc(title)}</h1>${switcher}</div></div>
-    ${circle('refresh','RotateCcw','Обновить') + circle('theme',dark?'Sun':'Moon',dark?'Светлая тема':'Тёмная тема')}
-    ${button('members',avatar(state.me),'iconbtn','aria-label="Участники группы"')}</header>`;
+    ${circle('sbp', 'CreditCard', 'Реквизиты СБП')}
+    ${btn('members', avatar(roomState.myMemberId), 'iconbtn', 'aria-label="Участники и настройки"')}</header>`;
 }
+
 function footer() {
-  return `<nav class="foot" aria-label="Разделы">${nav.map(([page,id,text])=>button('tab:'+page,icon(id,22)+text,'',route().view===page?'aria-current="page"':'')).join('')}</nav>`;
+  const cur = route().view;
+  return `<nav class="foot">${navItems.map(([page, ic, text]) =>
+    btn('tab:' + page, icon(ic, 22) + text, '', cur === page ? 'aria-current="page"' : '')
+  ).join('')}</nav>`;
 }
-function hero(clickable=true) {
-  const {incoming,outgoing,net}=balance();
-  const number=(net>0?'+':'')+money(net);
-  const stat=(label,n,arrow)=>`<div><span>${icon(arrow,15)}${label}</span><b class="money ${money(n).length>11?'smallMoney':''}">${money(n)}</b></div>`;
-  const waves=`<svg class="wave" viewBox="0 0 400 180" preserveAspectRatio="none" fill="none" aria-hidden="true">
-  <path d="M130 -20C260 11 171 129 432 120" stroke="#fff" stroke-opacity=".04" stroke-width="90"/>
-  ${Array.from({length:13},(_,i)=>`<path d="M${96+i*10} -60 Q${255+i*6} 12 ${240+i*7} 81 T${440+i*4} ${162-i*5}" stroke="#fff" stroke-width=".8" opacity=".10"/>`).join('')}</svg>`;
-  const inside = waves+`<span class="heroTitle">Мой баланс ${clickable?icon('ChevronRight',15):''}</span>
-    <span class="net money ${number.length>13?'long':number.length>9?'tight':''}">${number}</span>
+
+function heroCard(clickable = true) {
+  const {incoming, outgoing, net} = myBalanceSummary();
+  const number = (net > 0 ? '+' : '') + money(net);
+  const stat = (lbl, n, arrow) => `<div><span>${icon(arrow, 15)}${lbl}</span><b class="money ${money(n).length > 11 ? 'smallMoney' : ''}">${money(n)}</b></div>`;
+  const waves = `<svg class="wave" viewBox="0 0 400 180" preserveAspectRatio="none" fill="none" aria-hidden="true">
+    <path d="M130 -20C260 11 171 129 432 120" stroke="#fff" stroke-opacity=".04" stroke-width="90"/></svg>`;
+  const inner = waves + `<span class="heroTitle">Мой баланс ${clickable ? icon('ChevronRight', 15) : ''}</span>
+    <span class="net money ${number.length > 13 ? 'long' : number.length > 9 ? 'tight' : ''}">${number}</span>
     <span class="art">${root.querySelector('#cash-art').innerHTML}</span>
-    <span class="totals">${stat('Мне должны',incoming,'ArrowDownLeft')+stat('Я должен',outgoing,'ArrowUpRight')}</span>`;
-  return clickable?button('tab:balance',inside,'hero'):`<div class="hero">${inside}</div>`;
+    <span class="totals">${stat('Мне должны', incoming, 'ArrowDownLeft') + stat('Я должен', outgoing, 'ArrowUpRight')}</span>`;
+  return clickable ? btn('tab:balance', inner, 'hero') : `<div class="hero">${inner}</div>`;
 }
 
-
-// Open and settled operations use separate identifiers.
-function receiptProgress(b) {
-  const paid=b.items.filter(i=>i.amount>0);
-  const missing=paid.filter(i=>!i.people.length);
-  const filled=paid.length-missing.length;
-  const percent=paid.length ? 100*filled/paid.length : 0;
-  const bar=b.byItem?`<div class="track"><svg viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect width="${percent}" height="6"/></svg></div>`:'';
-  const text=b.reviewing?'На подтверждении':b.byItem?'Распределено '+filled+' из '+paid.length:
-    !b.expense&&!b.canAssign?'Сверьте итог и позиции':'Поровну · '+b.people.length+' чел.';
-  return {bar,text,missing};
-}
-function receiptDisc(b) {
-  return b.expense ? disc('Wallet','leaf') : disc('Utensils','peach');
-}
-function ticket(b) {
-  const {bar,text}=receiptProgress(b);
-  return button('bill:'+b.id,`<span class="line">${receiptDisc(b)}${nameLine(b.title,paidBy(b.owner))}${amount(b.total)}</span>
-    ${bar}<span class="between"><span class="sm">${text}</span><span class="ticketAct">Открыть${icon('ArrowRight',16)}</span></span>`,'sheet ticket');
-}
-function movement(e) {
-  const receiver=Number(Object.keys(e.shares)[0]);
-  return me(e.payer)+' → '+me(receiver);
-}
-function eventRow(e) {
-  return row(e.payment?disc('ArrowRightLeft','leaf'):disc('Wallet','lilac'), e.payment?'Возврат долга':e.title,
-    (e.payment?movement(e):paidBy(e.payer))+' · '+date(e.date), amount(e.amount)+chevron, 'detail:'+e.id);
-}
-function home() {
-  const drafts=state.drafts, events=state.history.slice(0,4);
-  return hero()+`<div class="actions">${action('expense','Добавить расход','Plus')+action('tab:bills','Разделить чек','ScanLine','')}</div>`+
-    (drafts.length?heading('В работе',drafts.length>1?'Все '+drafts.length:'','tab:bills')+ticket(drafts[0]):'')+
-    heading('Последние операции','Все'+icon('ChevronRight',16),'tab:history')+
-    section(events.length?events.map(eventRow).join(''):empty('Здесь появятся подтверждённые расходы и возвраты.'))+
-    missingFriends();
-}
-function bills() {
-  return button('camera',`<span class="vbox">${icon('Camera',26)}<strong>Сфотографировать чек</strong><span>Проверить и разделить</span></span>
-    ${root.querySelector('#scan-art').innerHTML}`,'hero scan-hero')+
-    `<div class="actions source-actions">${action('gallery','Из галереи','Images','')+action('manual','Вручную','PencilLine','')}</div>`+
-    errorBox+heading('В работе')+
-    (state.drafts.length?state.drafts.map(ticket).join(''):section(empty('Пока нет открытых чеков и расходов.')))+
-    note('Здесь также появляются чеки из группы. Отправьте фото с подписью /check.')+
-    goButton('expense','Расход без чека','Plus','');
-}
-function members() {
-  return heading(state.groupLabel)+section(ownFirst().map(id=>row(avatar(id),label(id),'','')).join(''))+
-    info('Если кого-то не хватает, попросите его отправить /join в этой группе и нажмите «Обновить список».')+
-    goButton('refresh','Обновить список','RotateCcw');
-}
-function groups(p) {
-  if (!p.groups.length) {
-    return section(empty('Пока нет доступных групп. Откройте /app в чате с ботом.'))+
-      goButton('groups','Проверить ещё раз','RotateCcw');
+function roomsView(p) {
+  let html = '';
+  if (orphanDrafts.length) {
+    html += heading('Чеки из лички') + orphanDrafts.map(b =>
+      btn('openOrphan:' + b.id, `<span class="line">${disc('Utensils', 'peach')}${nameLine(b.title, 'Выберите комнату, ' + b.items.length + ' поз.')}${amountSpan(b.total)}</span>`, 'sheet ticket')
+    ).join('');
   }
-  const list=p.groups.map(({label:title,key},index)=>{
-    const active=key===state?.groupKey;
-    const initial=[...title.trim()][0]||'#';
-    const badge=`<span class="avatar a${index%5}" aria-hidden="true">${esc(initial.toUpperCase())}</span>`;
-    return row(badge,title,active?'Текущая группа':'',active?check(true):chevron,
-      'switch:'+index,active?'aria-current="true"':'');
+  if (rooms.length) {
+    html += heading('Комнаты') + section(rooms.map((r, i) => {
+      const sub = `${r.memberCount} уч.` + (r.draftCount ? `, чеков: ${r.draftCount}` : '');
+      const netHtml = r.myNet === 0 ? '<small>в нуле</small>' : `<b class="money ${r.myNet > 0 ? 'pos' : 'neg'}">${r.myNet > 0 ? '+' : ''}${money(r.myNet)}</b>`;
+      return row(avatar(i + 1, r.title), r.title, esc(sub), netHtml + chevron, 'selectRoom:' + r.id);
+    }).join(''), 'group-list');
+  } else {
+    html += section(`<div class="welcome-card">
+      ${disc('Wallet', 'leaf', 24)}
+      <h3>Общие расходы</h3>
+      <p>Создайте комнату для поездки, ужина или компании друзей.</p>
+    </div>`, 'section');
+  }
+
+  const tabMode = p.formTab || 0;
+  html += `<div class="section">${segments('roomsTab', ['Новая комната', 'Войти по коду'], tabMode)}</div>`;
+  if (tabMode === 0) {
+    html += section(`
+      <form id="createRoomForm" autocomplete="off">
+        <label>Название комнаты<input name="roomTitle" maxlength="60" placeholder="Например, Пятница или Сочи" value="${esc(p.newTitle || '')}" required></label>
+        ${errorBox}
+        <div class="actions"><button type="submit" class="action primary">${icon('Plus', 18)}Создать комнату</button></div>
+      </form>`, 'inset');
+  } else {
+    html += section(`
+      <form id="joinCodeForm" autocomplete="off">
+        <label>Код или ссылка приглашения<input name="inviteCode" maxlength="120" placeholder="Вставьте код из ссылки" value="${esc(p.joinCode || '')}"></label>
+        ${errorBox}
+        <div class="actions"><button type="submit" class="action primary">${icon('ArrowRight', 18)}Присоединиться</button></div>
+      </form>`, 'inset');
+  }
+  return html;
+}
+
+function inviteView(p) {
+  const inv = p.invite;
+  let guestsHtml = '';
+  if (inv.guests.length) {
+    guestsHtml = heading('Вы уже среди гостей?') + section(
+      inv.guests.map(g => row(avatar(g.id, g.name), g.name, 'Привязать профиль', chevron, 'claimGuest:' + g.id)).join(''),
+      'compact'
+    );
+  }
+  return section(`${disc('UserPlus', 'leaf')}<h2 class="wrap">${esc(inv.title)}</h2>
+    <p class="sm">Приглашение в комнату</p>`, 'minihero') +
+    goBtn('acceptInvite', 'Войти как ' + (meUser?.name || 'новый участник'), 'Check') +
+    guestsHtml + errorBox;
+}
+
+function billTicket(b) {
+  const paid = b.items.filter(i => i.amount > 0);
+  const filled = paid.length - b.unclaimedCount;
+  const pct = paid.length ? Math.round(100 * filled / paid.length) : 0;
+  const sub = `Платил ${esc(memberShort(b.payerMemberId))}`;
+  const bar = b.splitMode === 'items' && paid.length
+    ? `<div class="track"><svg viewBox="0 0 100 6" preserveAspectRatio="none"><rect width="${pct}" height="6"/></svg></div>`
+    : '';
+  const foot = b.splitMode === 'items'
+    ? (b.unclaimedCount ? `Осталось ${b.unclaimedCount} поз. на ${money(b.unclaimedAmount)}` : 'Распределено')
+    : (b.splitMode === 'equal' ? 'Поровну' : b.splitMode === 'shares' ? 'По долям' : 'Точные суммы');
+  return btn('openBill:' + b.id, `<span class="line">${b.kind === 'expense' ? disc('Wallet', 'leaf') : disc('Utensils', 'peach')}${nameLine(b.title, sub)}${amountSpan(b.total)}</span>
+    ${bar}<span class="between"><span class="sm">${esc(foot)}</span><span class="ticketAct">Открыть${icon('ArrowRight', 16)}</span></span>`, 'sheet ticket');
+}
+
+function pendingSettlementsBlock() {
+  const pending = roomState.balances.pendingSettlements || [];
+  if (!pending.length) return '';
+  const meId = roomState.myMemberId;
+  const rows = pending.map(s => {
+    const isReceiver = s.to === meId || member(s.to).isGuest;
+    const title = `${memberShort(s.from)} → ${memberShort(s.to)}`;
+    const sub = isReceiver ? 'Отметил перевод — подтвердите получение' : 'Ожидает подтверждения получателя';
+    const controls = isReceiver
+      ? `<div class="actions" style="margin-top:8px">${action('confirmSettle:' + s.id, 'Подтвердить', 'Check', 'primary')}${action('rejectSettle:' + s.id, 'Отклонить', '', 'danger')}</div>`
+      : `<div class="actions" style="margin-top:8px">${action('deleteSettle:' + s.id, 'Отменить запрос', '', 'danger')}</div>`;
+    return `<div class="sheet inset pending-card" style="margin-bottom:10px">
+      <div class="between">${nameLine(title, esc(sub))}<b class="money pos">${money(s.amount)}</b></div>${controls}</div>`;
   }).join('');
-  return section(list,'group-list')+note('У каждой группы свои чеки, баланс и история.');
-}
-function history(p) {
-  const filter=p.filter||0;
-  const events=state.history.filter(e=>!filter||e.payment===(filter===2));
-  return segments('filter',['Все','Расходы','Возвраты'],filter)+section(events.map(eventRow).join('')||empty('Событий пока нет'))+
-    (state.history.length===100?note('Показаны последние 100 операций группы.'):'');
-}
-function sharesRows(ownerId,shares) {
-  return section([ownerId,...Object.keys(shares).map(Number).filter(x=>x!==ownerId)].map(id=>
-    row(avatar(id),label(id),id===ownerId?'Доля плательщика':me(id)+' → '+me(ownerId),amount(shares[id]||0))).join(''),'compact');
-}
-function detail(p) {
-  const event=state.history.find(e=>e.id===p.id);
-  if (!event) return info('Запись недоступна.');
-  if (event.payment) return paymentHeader({from:event.payer,to:Number(Object.keys(event.shares)[0]),amount:event.amount})+
-    note('Возврат подтверждён · '+date(event.date));
-  return section(`${disc('Wallet','lilac')}<h2 class="wrap">${esc(event.title)}</h2>
-    <strong class="big money">${money(event.amount)}</strong><small>${esc(paidBy(event.payer))} · ${date(event.date)}</small>`,'minihero')+
-    heading('По участникам')+sharesRows(event.payer,event.shares);
-}
-function balances(p) {
-  const mine=(incoming,title)=>{
-    const rows=state.debts.filter(d=>(incoming?d.to:d.from)===state.me).map(d=>{
-      const other=incoming?d.from:d.to;
-      return row(avatar(other),name(other),incoming?'Отметить возврат':'Подтвердит получатель',
-        `<b class="money ${incoming?'pos':'neg'}">${money(d.amount)}</b>`+chevron,'pair:'+d.from+':'+d.to);
-    }).join('');
-    return rows ? heading(title)+section(rows) : '';
-  };
-  let rows=mine(true,'Мне должны') + mine(false,'Я должен');
-  if (p.filter===1) {
-    rows=state.debts.map(d=>row(avatar(d.from),me(d.from)+' → '+me(d.to),
-      d.to===state.me?'Отметить возврат':'',amount(d.amount)+chevron,'pair:'+d.from+':'+d.to)).join('');
-    if (rows) rows=section(rows);
-  }
-  return hero(false)+`<div class="section">${segments('filter',['Мои долги','Вся группа'],p.filter||0)}</div>`+
-    (rows||section(empty(p.filter?'В группе нет долгов':'У вас нет долгов')))+goButton('expense','Добавить расход','Plus');
-}
-function paymentHeader(d) {
-  return section(`<div class="line center">${avatar(d.from)} ${icon('ArrowRight',24)} ${avatar(d.to)}</div>
-    <h2 class="wrap">${esc(me(d.from))} → ${esc(me(d.to))}</h2><strong class="big money">${money(d.amount)}</strong>`,'minihero');
-}
-function pair(p) {
-  const {d}=p;
-  const items=state.history.filter(e=>(e.payer===d.to&&e.shares[d.from])||(e.payer===d.from&&e.shares[d.to]));
-  return paymentHeader(d)+(state.me===d.to?goButton('pay','Отметить возврат','Check'):
-    info('Подтвердить получение денег может только '+name(d.to)+'.'))+
-    (items.length?heading('Последние операции пары')+section(items.map(eventRow).join('')):'');
-}
-function pay(p) {
-  return paymentHeader(p.d)+info('Подтвердите, только если уже получили всю сумму. Бот отметит возврат в балансе. Деньги через приложение не переводятся.')+
-    goButton('settle','Да, деньги получены','Check')+goButton('back','Отмена','','');
+  return heading('Ждут подтверждения') + rows;
 }
 
-function participantList(p) {
-  return heading(p.view==='dish'?'Кто делит':'Делим поровну',p.people.length===ids.length?'Снять все':'Выбрать всех','allPeople')+
-    section(ownFirst().map(id=>row(avatar(id),label(id),'',
-      `<span class="money amount" data-share="${id}"></span>`+check(p.people.includes(id)),'person:'+id,
-      pressed(p.people.includes(id)))).join(''),'compact')+missingFriends();
+function historyRow(entry) {
+  if (entry._type === 'settlement') {
+    const s = entry.data;
+    const title = `${memberShort(s.from)} → ${memberShort(s.to)}`;
+    const badge = s.status === 'pending' ? ' <span class="badge warn">ждёт</span>' : '';
+    return row(disc('ArrowRightLeft', 'leaf'), 'Возврат: ' + title, formatDate(s.createdAt) + badge, amountSpan(s.amount) + chevron, 'openSettlement:' + s.id);
+  }
+  const b = entry.data;
+  const sub = `${esc(memberShort(b.payerMemberId))}, ${formatDate(b.committedAt || b.createdAt)}`;
+  return row(b.kind === 'receipt' ? disc('Utensils', 'peach') : disc('Wallet', 'lilac'), b.title, sub, amountSpan(b.total) + chevron, 'openBill:' + b.id);
 }
-function expense(p) {
-  return `<form id="expense" autocomplete="off" novalidate>${section(`
-    <label>Сумма, ₽<input class="suminput" name="amount" maxlength="16" inputmode="decimal" value="${esc(p.value)}" placeholder="0,00" required></label>
-    <label>Назначение<input name="title" value="${esc(p.title)}" maxlength="80" placeholder="Например, такси до дома" required></label>
-    <div class="sep"></div>${row(avatar(state.me),'Плательщик',label(state.me),'')}`,'inset')}
-    ${participantList(p)}<div class="sm section" aria-live="polite" id="split"></div>${errorBox}
-    ${info('Голосование появится в группе «'+state.groupLabel+'». Долги изменятся после вашего подтверждения.')}
-    <div class="actions"><button type="submit" class="action primary">Создать голосование ${icon('ArrowRight',18)}</button></div>
+
+function homeView() {
+  const drafts = roomState.bills.filter(b => b.status === 'draft');
+  const committed = roomState.bills.filter(b => b.status === 'committed').map(b => ({_type: 'bill', ts: b.committedAt || b.createdAt, data: b}));
+  const settles = roomState.settlements.filter(s => s.status === 'confirmed').map(s => ({_type: 'settlement', ts: s.confirmedAt || s.createdAt, data: s}));
+  const recent = [...committed, ...settles].sort((a, b) => b.ts - a.ts).slice(0, 5);
+
+  return heroCard() +
+    `<div class="actions">${action('newExpense', 'Расход', 'Plus')}${action('newReceipt', 'Чек', 'ScanLine', '')}</div>` +
+    pendingSettlementsBlock() +
+    (drafts.length ? heading('Открытые чеки') + drafts.map(billTicket).join('') : '') +
+    heading('Последние операции', 'Все' + icon('ChevronRight', 16), 'tab:history') +
+    section(recent.length ? recent.map(historyRow).join('') : empty('Операций пока нет'));
+}
+
+function billsView() {
+  return btn('camera', `<span class="vbox">${icon('Camera', 26)}<strong>Сфотографировать чек</strong><span>Камера телефона</span></span>`, 'hero scan-hero') +
+    `<div class="actions source-actions">${action('gallery', 'Из галереи', 'Images', '')}${action('manualReceipt', 'Вручную', 'PencilLine', '')}</div>` +
+    errorBox;
+}
+
+function expenseView(p) {
+  const modes = ['equal', 'shares', 'exact'];
+  const modeIdx = modes.indexOf(p.splitMode);
+  const totalKop = parseRubles(p.value) || 0;
+  const payerOpts = orderedMembers().map(m => `<option value="${m.id}" ${m.id === p.payerMemberId ? 'selected' : ''}>${esc(memberLabel(m.id))}</option>`).join('');
+
+  // Compute live preview
+  let previewMap = {};
+  let summaryNote = '';
+  const selectedIds = orderedMembers().filter(m => p.selected.includes(m.id)).map(m => m.id);
+  if (p.splitMode === 'equal') {
+    previewMap = splitWeightedLocal(totalKop, Object.fromEntries(selectedIds.map(id => [id, 1])));
+    summaryNote = totalKop && selectedIds.length ? `По ${money(Math.round(totalKop / selectedIds.length))} на ${selectedIds.length} чел.` : 'Укажите сумму и участников';
+  } else if (p.splitMode === 'shares') {
+    const w = Object.fromEntries(selectedIds.map(id => [id, p.weights[id] || 1]));
+    previewMap = splitWeightedLocal(totalKop, w);
+    const totalW = sum(Object.values(w));
+    summaryNote = totalKop && totalW ? `Всего долей: ${totalW}` : 'Укажите сумму и доли';
+  } else {
+    let entered = 0;
+    for (const id of selectedIds) {
+      const v = parseRubles(p.exacts[id], {allowZero: true}) || 0;
+      previewMap[id] = v;
+      entered += v;
+    }
+    const diff = totalKop - entered;
+    summaryNote = !totalKop ? 'Укажите общую сумму' : (diff === 0 ? 'Суммы совпадают ✓' : (diff > 0 ? `Осталось распределить: ${money(diff)}` : `Перебор: ${money(-diff)}`));
+  }
+
+  const allSelected = selectedIds.length === roomState.members.length;
+  const rows = orderedMembers().map(m => {
+    const on = p.selected.includes(m.id);
+    let tail = '';
+    if (p.splitMode === 'equal') {
+      tail = `<span class="money amount">${on && previewMap[m.id] != null ? money(previewMap[m.id]) : ''}</span>${check(on)}`;
+      return row(avatar(m.id), memberLabel(m.id), '', tail, 'expToggle:' + m.id, `aria-pressed="${on}"`);
+    }
+    if (p.splitMode === 'shares') {
+      const w = p.weights[m.id] || 1;
+      const step = on
+        ? `<span class="stepper">${btn('expShare:' + m.id + ':-1', icon('Minus', 14), '', 'aria-label="Меньше"')}<span>×${w}</span>${btn('expShare:' + m.id + ':1', icon('Plus', 14), '', 'aria-label="Больше"')}</span>`
+        : '';
+      return `<div class="split-row">
+        ${btn('expToggle:' + m.id, avatar(m.id) + nameLine(memberLabel(m.id), on && previewMap[m.id] != null ? money(previewMap[m.id]) : 'не участвует'), 'row-tap')}
+        ${step}${btn('expToggle:' + m.id, check(on), 'iconbtn')}
+      </div>`;
+    }
+    return `<div class="split-row">
+      ${avatar(m.id)}${nameLine(memberLabel(m.id), '')}
+      <input class="inline-num" inputmode="decimal" placeholder="0" data-exp-exact="${m.id}" value="${esc(p.exacts[m.id] ?? '')}">
+    </div>`;
+  }).join('');
+
+  const notifyToggle = (!p.editId && roomState.room.linkedChatId)
+    ? `<label class="check-label"><input type="checkbox" name="notifyChat" ${p.notifyChat ? 'checked' : ''}>Отправить в чат</label>`
+    : '';
+
+  const photoHtml = p.photoUrl
+    ? `<div class="between" style="margin-top:12px">
+        <span class="line" style="width:auto"><img src="${esc(p.photoUrl)}" alt="Фото" style="width:44px;height:44px;object-fit:cover;border-radius:10px;flex:none"><small>${esc(p.photoFile?.name || 'Фото прикреплено')}</small></span>
+        ${btn('expClearPhoto', 'Убрать', 'link danger')}
+       </div>`
+    : (p.hadPhoto && !p.removePhoto
+      ? `<div class="between" style="margin-top:12px">
+          ${btn('photo:' + p.editId, icon('Image', 16) + 'Прикреплённое фото', 'link')}
+          ${btn('expClearPhoto', 'Убрать', 'link danger')}
+         </div>`
+      : `<div style="margin-top:10px">${btn('expPickPhoto', icon('Image', 16) + 'Прикрепить фото', 'link')}</div>`);
+
+  return `<form id="expenseForm" autocomplete="off" novalidate>
+    ${section(`
+      <label>Сумма, ₽<input class="suminput" name="amount" inputmode="decimal" maxlength="16" placeholder="0,00" value="${esc(p.value)}" required></label>
+      <label>За что<input name="title" maxlength="80" placeholder="Например, такси или отель" value="${esc(p.title)}" required></label>
+      <label>Кто платил<select name="payer">${payerOpts}</select></label>
+      ${photoHtml}
+      ${notifyToggle}
+    `, 'inset')}
+    <div class="section">${segments('expMode', ['Поровну', 'Доли ×', 'Точно ₽'], modeIdx)}</div>
+    ${heading('Участники', p.splitMode !== 'exact' ? (allSelected ? 'Снять все' : 'Выбрать всех') : '', 'expToggleAll')}
+    ${section(rows, 'compact')}
+    <p class="sm section" id="expSummary">${esc(summaryNote)}</p>
+    ${errorBox}
+    <div class="actions"><button type="submit" class="action primary">${icon('Check', 18)}${p.editId ? 'Сохранить изменения' : 'Записать в баланс'}</button></div>
   </form>`;
 }
-function previewShares(p) {
-  const n=p.view==='dish' ? p.value : parse(p.value);
-  const parts=split(n,p.people);
-  stage.querySelectorAll('[data-share]').forEach(el=>{
-    el.textContent = el.dataset.share in parts?money(parts[el.dataset.share]):'';
-  });
-  const result=stage.querySelector('#split');
-  if (result) result.textContent=!n?'Укажите сумму в рублях':!p.people.some(id=>id!==state.me)?'Выберите хотя бы одного друга.':
-    'Ваша доля '+money(parts[state.me]||0)+' · Вам вернут '+money(n-(parts[state.me]||0));
-}
-function chooseDish(p) {
-  return section(`<div class="between">${nameLine(p.title,'Делим поровну')}${amount(p.value)}</div>`,'inset')+
-    participantList(p)+note('Снимите все отметки, чтобы оставить позицию свободной. При делении общих блюд итоговые доли могут отличаться на копейку.')+
-    goButton('saveDish','Сохранить выбор','Check');
-}
-function review(b) {
-  const after=balance(b.shares), changes=hasDebt(b);
-  const preview=changes?heading('Баланс после расчёта')+section(
-    `<div class="between"><span>Мне должны</span><b class="money pos">${money(after.incoming)}</b></div>
-     <div class="between"><span>Я должен</span><b class="money">${money(after.outgoing)}</b></div>
-     <small>С учётом прошлых расходов и возвратов</small>`,'summary')
-    :info('Вся сумма у плательщика. Чек закроется без записи в историю, баланс останется прежним.');
-  return section(`${receiptDisc(b)}<h2 class="wrap">${esc(b.title)}</h2>
-    <strong class="big money">${money(b.total)}</strong><small>${esc(paidBy(b.owner))}</small>`,'minihero')+
-    heading('По участникам')+sharesRows(b.owner,b.shares)+(owner(b)?preview+
-    goButton('save',changes?'Подтвердить расчёт':'Закрыть без долгов','Check')+
-    goButton('reopen','Вернуться к выбору','ArrowLeft',''):info('Плательщик проверяет суммы. Голосование приостановлено.'));
+
+function billView(p) {
+  const b = billById(p.id);
+  if (!b) return info('Операция не найдена или удалена.') + goBtn('tab:home', 'На главную');
+
+  // Unassigned DM draft -> pick room first!
+  if (b.roomId == null) {
+    const roomChoices = rooms.map((r, i) => row(avatar(i + 1, r.title), r.title, `${r.memberCount} уч.`, chevron, 'assignRoom:' + b.id + ':' + r.id)).join('');
+    return section(`${disc('Utensils', 'peach')}<h2 class="wrap">${esc(b.title)}</h2>
+      <strong class="big money">${money(b.total)}</strong>
+      <small>${b.items.length} поз.</small>`, 'minihero') +
+      heading('В какую комнату добавить чек?') +
+      (rooms.length ? section(roomChoices) : info('Сначала создайте комнату на экране комнат.')) +
+      goBtn('openRooms', 'Создать новую комнату', 'Plus', '') +
+      goBtn('deleteBill:' + b.id, 'Удалить чек', 'Trash2', 'danger');
+  }
+
+  // Regular expense detail view (committed)
+  if (b.kind === 'expense') {
+    const sharesHtml = orderedMembers()
+      .filter(m => Number(b.shares[String(m.id)] || 0) > 0 || m.id === b.payerMemberId)
+      .map(m => {
+        const amt = Number(b.shares[String(m.id)] || 0);
+        const sub = m.id === b.payerMemberId ? 'Доля плательщика' : `${memberShort(m.id)} → ${memberShort(b.payerMemberId)}`;
+        return row(avatar(m.id), memberLabel(m.id), esc(sub), amountSpan(amt));
+      }).join('');
+    return section(`${disc('Wallet', 'lilac')}<h2 class="wrap">${esc(b.title)}</h2>
+      <strong class="big money">${money(b.total)}</strong>
+      <small>Платил ${esc(memberShort(b.payerMemberId))}, ${formatDate(b.committedAt || b.createdAt)}</small>
+      ${b.hasPhoto ? btn('photo:' + b.id, icon('Image', 16) + 'Посмотреть фото', 'link') : ''}`, 'minihero') +
+      heading('Распределение') + section(sharesHtml, 'compact') +
+      `<div class="actions">${action('editExpense:' + b.id, 'Изменить', 'PencilLine', '')}${action('deleteBill:' + b.id, 'Удалить', 'Trash2', 'danger')}</div>`;
+  }
+
+  // Receipt view (draft or committed — full items always preserved!)
+  const committed = b.status === 'committed';
+  const paid = b.items.filter(i => i.amount > 0);
+  const filled = paid.length - b.unclaimedCount;
+  const pct = paid.length ? Math.round(100 * filled / paid.length) : 0;
+  const srcBadge = b.source === 'fns' ? '<span class="badge ok">ФНС</span>' : (b.source === 'ocr' ? '<span class="badge">OCR</span>' : '<span class="badge">Вручную</span>');
+  const statusBadge = committed ? '<span class="badge ok">Записан в баланс</span>' : '<span class="badge warn">Черновик</span>';
+
+  const payerOpts = orderedMembers().map(m => `<option value="${m.id}" ${m.id === b.payerMemberId ? 'selected' : ''}>${esc(memberLabel(m.id))}</option>`).join('');
+
+  const topCard = section(`
+    <div class="between">${nameLine(b.title, `${srcBadge} ${statusBadge}`)}<b class="money aggregate">${money(b.total)}</b></div>
+    ${b.adjustmentAmount ? `<div class="between sm" style="margin-top:6px"><span>Позиции: ${money(b.subtotal)}</span><b class="${b.adjustmentAmount > 0 ? 'blue' : 'pos'}">${esc(b.adjustmentLabel || (b.adjustmentAmount > 0 ? 'Чаевые' : 'Скидка'))}: ${b.adjustmentAmount > 0 ? '+' : ''}${money(b.adjustmentAmount)}</b></div>` : ''}
+    ${b.splitMode === 'items' && paid.length ? `<div class="track"><svg viewBox="0 0 100 6" preserveAspectRatio="none"><rect width="${pct}" height="6"/></svg></div>
+      <div class="between sm"><span>Выбрано ${filled} из ${paid.length}</span><b class="${b.unclaimedCount ? 'blue' : 'pos'}">${b.unclaimedCount ? 'Осталось ' + money(b.unclaimedAmount) : 'Всё готово ✓'}</b></div>` : ''}
+    <div class="sep"></div>
+    <label>Плательщик<select data-bill-payer="${b.id}">${payerOpts}</select></label>
+    <div class="between" style="margin-top:10px;flex-wrap:wrap">
+      ${b.hasPhoto ? btn('photo:' + b.id, icon('Image', 16) + 'Оригинал', 'link') : ''}
+      ${btn('editReceipt:' + b.id, icon('PencilLine', 16) + 'Позиции и итог', 'link')}
+      ${roomState.room.linkedChatId ? btn('shareChat:' + b.id, icon('Share2', 16) + 'В чат', 'link') : ''}
+    </div>
+  `, 'inset');
+
+  // Tips / Discount quick chips
+  const adjVal = b.adjustmentAmount || 0;
+  const sub = b.subtotal || 0;
+  const gapDiff = b.printedTotal && sub && b.printedTotal !== sub && adjVal === 0 ? (b.printedTotal - sub) : 0;
+  const tipsBar = sub > 0 ? section(`
+    <strong>Чаевые и скидка</strong>
+    <div class="chips">
+      ${btn('tipPct:' + b.id + ':0', 'Нет', 'chip', `aria-pressed="${adjVal === 0}"`)}
+      ${btn('tipPct:' + b.id + ':10', '+10%', 'chip', `aria-pressed="${adjVal === Math.round(sub * 0.1)}"`)}
+      ${btn('tipPct:' + b.id + ':15', '+15%', 'chip', `aria-pressed="${adjVal === Math.round(sub * 0.15)}"`)}
+      ${btn('tipCustom:' + b.id, adjVal ? `${adjVal > 0 ? '+' : ''}${money(adjVal)}` : 'Своя сумма', 'chip')}
+      ${gapDiff ? btn('tipGap:' + b.id + ':' + gapDiff, `Разница ${gapDiff > 0 ? '+' : ''}${money(gapDiff)}`, 'chip on') : ''}
+    </div>
+  `, 'inset section') : '';
+
+  // Split mode switcher
+  const modeBar = `<div class="section">${segments('billMode:' + b.id, ['По позициям', 'Поровну'], b.splitMode === 'items' ? 0 : 1)}</div>`;
+
+  const isPayer = b.payerMemberId === roomState.myMemberId;
+  let bodyHtml = '';
+  if (b.splitMode === 'items') {
+    const viewMode = isPayer ? (p.viewMode || 0) : 0; // 0 = by person, 1 = by dish
+    const personId = (isPayer && memberMap.has(p.personId)) ? p.personId : roomState.myMemberId;
+    const pickBar = isPayer && roomState.members.length > 1
+      ? `<div class="pick">${orderedMembers().map(m =>
+          btn('billPerson:' + m.id, avatar(m.id) + `<span class="cut">${esc(memberShort(m.id))}</span>`, '', `aria-pressed="${personId === m.id}"`)
+        ).join('')}</div>`
+      : '';
+    const personTotal = Number(b.shares[String(personId)] || 0);
+
+    const itemsRows = b.items.map(it => {
+      const claimMap = new Map(it.claims.map(c => [c.memberId, c.weight]));
+      const totalPortions = sum(it.claims.map(c => c.weight));
+      const votersTxt = it.claims.length
+        ? it.claims.map(c => memberShort(c.memberId) + (c.weight > 1 ? ` ×${c.weight}` : '')).join(', ')
+        : 'не выбрано';
+      const titleHtml = esc(it.name) + (it.note ? `<span class="item-note">(${esc(it.note)})</span>` : '');
+      const subTxt = (it.issue ? `<span class="neg">${esc(it.issue)}</span>, ` : '') + esc(votersTxt);
+      if (it.amount <= 0) {
+        return `<div class="row"><span class="rowbody"><span class="vbox grow"><span class="rowname">${titleHtml}</span></span><small>Бесплатно</small></span></div>`;
+      }
+      if (viewMode === 1) {
+        return row(`<span class="disc">${totalPortions || '0'}</span>`, it.name + (it.note ? ` (${it.note})` : ''), esc(votersTxt), amountSpan(it.amount) + chevron, 'openDish:' + b.id + ':' + it.id);
+      }
+      const myW = claimMap.get(personId) || 0;
+      const stepper = myW > 0
+        ? `<span class="stepper">${btn(`stepClaim:${b.id}:${it.id}:${personId}:${myW - 1}`, icon('Minus', 14), '', 'aria-label="Убрать порцию"')}<span>${myW}</span>${btn(`stepClaim:${b.id}:${it.id}:${personId}:${myW + 1}`, icon('Plus', 14), '', 'aria-label="Добавить порцию"')}</span>`
+        : '';
+      return `<div class="split-row">
+        ${btn(`toggleClaim:${b.id}:${it.id}:${personId}`, check(myW > 0) + `<span class="vbox grow"><span class="rowname">${titleHtml}</span><small>${subTxt}</small></span>`, 'row-tap')}
+        ${stepper}
+        <span class="money amount">${money(it.amount)}</span>
+      </div>`;
+    }).join('');
+
+    const subToggle = isPayer ? segments('billSubView', ['По людям', 'По блюдам'], viewMode) : '';
+    bodyHtml = subToggle +
+      (viewMode === 0 ? `<div class="floating">${pickBar}<div class="between share-title">
+        <h3>${personId === roomState.myMemberId ? 'Мои позиции' : esc(memberName(personId))}</h3>
+        <b class="blue money">${money(personTotal)}</b></div></div>` : '') +
+      section(itemsRows || empty('Позиции не найдены'), 'compact');
+  } else {
+    const selectedIds = b.splits.map(s => s.memberId);
+    const allOn = selectedIds.length === roomState.members.length;
+    const eqRows = orderedMembers().map(m => {
+      const on = selectedIds.includes(m.id);
+      const share = Number(b.shares[String(m.id)] || 0);
+      return row(avatar(m.id), memberLabel(m.id), '', (on ? amountSpan(share) : '') + check(on), `toggleEq:${b.id}:${m.id}`, `aria-pressed="${on}"`);
+    }).join('');
+    bodyHtml = heading('Делим поровну', allOn ? 'Снять все' : 'Выбрать всех', 'toggleEqAll:' + b.id) + section(eqRows, 'compact');
+  }
+
+  // Dropped OCR lines (restorable in 1 tap!)
+  const droppedHtml = b.dropped?.length ? `<details><summary>Отброшенные строки (${b.dropped.length})</summary>${
+    section(b.dropped.map(it => `<div class="split-row">
+      ${nameLine(it.name, money(it.amount))}
+      ${btn(`restoreItem:${b.id}:${it.id}`, 'Вернуть', 'link')}
+    </div>`).join(''), 'compact')
+  }</details>` : '';
+
+  // Live per-member shares summary
+  const shareEntries = orderedMembers()
+    .map(m => ({m, amt: Number(b.shares[String(m.id)] || 0)}))
+    .filter(x => x.amt > 0);
+  const sharesSummary = shareEntries.length ? heading('Итоговые доли') + section(
+    shareEntries.map(({m, amt}) => row(avatar(m.id), memberLabel(m.id), m.id === b.payerMemberId ? 'Доля плательщика' : `${memberShort(m.id)} → ${memberShort(b.payerMemberId)}`, amountSpan(amt))).join(''),
+    'compact'
+  ) : '';
+
+  const waitingOthers = !committed && b.splitMode === 'items' && b.unclaimedCount > 0;
+  let footerActions = '';
+  if (committed) {
+    footerActions = `<div class="actions">${action('reopenBill:' + b.id, 'Вернуть в черновик', 'RotateCcw', '')}${action('deleteBill:' + b.id, 'Удалить', 'Trash2', 'danger')}</div>`;
+  } else if (waitingOthers) {
+    if (isPayer || b.createdBy === meUser?.id) {
+      footerActions = goBtn('notifyBill:' + b.id, 'Позвать друзей отметить', 'Bell') +
+        `<div class="actions">${action('copyBillLink:' + b.id, 'Ссылка на чек', 'Copy', '')}${action('tab:home', 'Готово', 'Check', '')}</div>` +
+        goBtn('deleteBill:' + b.id, 'Удалить черновик', 'Trash2', 'danger');
+    } else {
+      footerActions = goBtn('tab:home', 'Готово', 'Check');
+    }
+  } else {
+    footerActions = goBtn('commitBill:' + b.id, 'Записать в баланс', 'Check') +
+      goBtn('deleteBill:' + b.id, 'Удалить черновик', 'Trash2', 'danger');
+  }
+
+  return topCard + tipsBar + modeBar + bodyHtml + droppedHtml + sharesSummary + errorBox + footerActions;
 }
 
-
-function portionRows(b,person,byDish=false) {
-  return section(b.items.map((item,k)=>{
-    const on=item.people.includes(person);
-    const others=item.people.map(me).join(', ');
-    const title=item.title||'Без названия';
-    if (item.amount<=0) return row('',title,'',item.amount===0?'<small>Бесплатно</small>':amount(item.amount));
-    const participants=others||(byDish?'Выбрать участников':'Не выбрано');
-    const text=item.issue ? participants+' · '+item.issue : participants;
-    if (byDish) return row(`<span class="disc">${k+1}</span>`,title,text,amount(item.amount)+chevron,'dish:'+k);
-    const tail=`<span class="vbox right">${amount(item.amount)}
-      ${item.people.length>1?`<small>на ${item.people.length} чел.</small>`:''}</span>`;
-    return row(check(on),title,text,tail,'claim:'+k,pressed(on));
-  }).join(''),'compact');
-}
-function byItem(b,p) {
-  const payer=owner(b), byDish=payer&&p.mode===1;
-  const person=payer&&names.has(p.person)?p.person:state.me;
-  let controls=payer?`<div class="section">${segments('modeView',['По людям','По блюдам'],p.mode||0)}</div>`:
-    info('Отметьте свои блюда. Расчёт подтвердит плательщик — '+name(b.owner)+'.');
-  let select='';
-  if (payer&&!byDish) {
-    select=`<div class="pick" aria-label="Чьи блюда отмечаете">${ownFirst().map(id=>button('selectPerson:'+id,
-      avatar(id)+`<span class="cut">${esc(me(id))}</span>`,'',pressed(person===id)+` aria-label="${esc(label(id))}"`)).join('')}</div>`;
-  }
-  if (!byDish) {
-    controls+=`<div class="floating">${select}<div class="between share-title">
-      <h3 class="wrap">${person===state.me?'Мои позиции':esc(name(person))}</h3>
-      <b class="blue money">${money(b.shares[person]||0)}</b></div></div>`;
-  }
-  return controls+portionRows(b,person,byDish)+note('Общее блюдо делится поровну между всеми, кто его выбрал.');
-}
-function byParticipant(b) {
-  const choose=owner(b);
-  let rows=ownFirst().map(id=>{
-    const checked=b.people.includes(id), allowed=choose||id===state.me;
-    return row(avatar(id),label(id),'', (id in b.shares?amount(b.shares[id]):'')+
-      (allowed?check(checked):checked?icon('Check',18):''),
-      allowed?'participant:'+id:'',pressed(checked));
+function dishView(p) {
+  const b = billById(p.billId);
+  const it = b?.items.find(x => x.id === p.itemId);
+  if (!b || !it) return info('Позиция не найдена.');
+  const claimMap = new Map(it.claims.map(c => [c.memberId, c.weight]));
+  const rows = orderedMembers().map(m => {
+    const w = claimMap.get(m.id) || 0;
+    const step = w > 0
+      ? `<span class="stepper">${btn(`stepClaim:${b.id}:${it.id}:${m.id}:${w - 1}`, icon('Minus', 14))}<span>${w}</span>${btn(`stepClaim:${b.id}:${it.id}:${m.id}:${w + 1}`, icon('Plus', 14))}</span>`
+      : '';
+    return `<div class="split-row">
+      ${btn(`toggleClaim:${b.id}:${it.id}:${m.id}`, avatar(m.id) + nameLine(memberLabel(m.id), w > 0 ? `Порций: ${w}` : ''), 'row-tap')}
+      ${step}${btn(`toggleClaim:${b.id}:${it.id}:${m.id}`, check(w > 0), 'iconbtn')}
+    </div>`;
   }).join('');
-  return heading('Делим поровну',choose?(ids.every(id=>b.people.includes(id))?'Снять все':'Выбрать всех'):'','setAll')+
-    section(rows,'compact')+(!choose?note('Вы можете изменить только своё участие.'):'');
+  return section(`<div class="between">${nameLine(it.name, it.note ? esc(it.note) : '')}${amountSpan(it.amount)}</div>`, 'inset') +
+    heading('Участники') + section(rows, 'compact') + goBtn('back', 'Готово', 'Check');
 }
-function receipt(p) {
-  const b=bill(p.id);
-  if (!b) return info('Чек закрыт или истёк срок голосования.')+goButton('tab:bills','К чекам');
-  if (b.reviewing) return review(b);
-  const payer=owner(b);
-  const {bar,text,missing}=receiptProgress(b);
-  const mismatch=!b.expense&&!b.canAssign;
-  const summary=section(`<div class="between">${nameLine(b.title,paidBy(b.owner))}
-      <b class="money aggregate">${b.total?money(b.total):'Нет итога'}</b></div>
-    ${bar}<div class="between sm light"><span>${text}</span>${b.byItem?
-      `<b class="${missing.length?'blue':'pos'}">${missing.length?'Осталось '+money(sum(missing)):'Всё готово'}</b>`:''}</div>
-    ${b.photo||payer?`<div class="between">
-      ${b.photo?button('photo',icon('Image',16)+'Оригинал','link'):''}
-      ${payer?button('edit',icon('PencilLine',16)+(b.expense?'Изменить сумму':'Изменить чек'),'link'):''}
-    </div>`:''}`,'inset');
-  const discrepancy=mismatch?info((b.total?'Сумма позиций '+money(sum(b.items))+'. ':'Не удалось прочитать итог. ')+
-    (payer?'Исправьте чек для выбора по позициям.':'Исправить чек может плательщик.')+
-    (b.total?' Сейчас доступно деление поровну.':'')):'';
-  const items=!b.byItem&&b.items.length?`<details><summary>Позиции чека · ${b.items.length}</summary>${
-    section(b.items.map(i=>row('',i.title||'Без названия',i.issue,amount(i.amount))).join(''),'compact')
-  }</details>`:'';
-  const unavailable=!b.total&&!b.canAssign;
-  const choices=unavailable?'':(b.byItem?byItem(b,p):byParticipant(b));
-  const controls=payer?(
-    (!unavailable?goButton('review','Проверить расчёт','ArrowRight'):'')+
-    (b.canAssign?goButton('mode',b.byItem?'Разделить весь чек поровну':'Разделить по позициям','',''):'')+
-    goButton('cancel',b.expense?'Отменить расход':'Отменить чек','','danger')):goButton('back','Готово','Check');
-  return summary+discrepancy+items+choices+missingFriends()+errorBox+controls;
+
+function editReceiptView(p) {
+  const rows = p.lines.map((l, i) => `
+    <div class="line receipt-input">
+      <input maxlength="100" data-edit-line="${i}" data-part="name" placeholder="Название" value="${esc(l.name)}">
+      <input inputmode="decimal" maxlength="16" data-edit-line="${i}" data-part="amount" placeholder="₽" value="${esc(l.amount)}">
+      ${circle('removeEditLine:' + i, 'Trash2', 'Удалить')}
+    </div>`).join('');
+  const sub = p.lines.reduce((acc, l) => acc + (parseRubles(l.amount, {allowZero: true}) || 0), 0);
+  const adj = parseRubles(p.adjStr, {allowZero: true, allowNegative: true}) || 0;
+  return section(`
+    <label>Название чека<input name="editTitle" maxlength="80" value="${esc(p.title)}" placeholder="Например, Хинкальная"></label>
+    <div class="sep"></div>
+    <div class="between"><strong>Позиции</strong><small>Сумма в ₽</small></div>
+    ${rows}
+    ${btn('addEditLine', icon('Plus', 17) + 'Добавить позицию', 'link')}
+    <div class="sep"></div>
+    <label>Чаевые или скидка, ₽<input name="editAdj" inputmode="text" maxlength="16" value="${esc(p.adjStr)}" placeholder="+500 или -200"></label>
+    <div class="between section"><b>Итого</b><strong class="money" id="editTotalVal">${money(Math.max(0, sub + adj))}</strong></div>
+  `, 'inset') +
+  errorBox +
+  goBtn('saveReceiptEdit', p.billId ? 'Сохранить чек' : 'Создать чек', 'Check');
 }
-function editData(b) {
-  return {
-    id:b?.id,revision:b?.revision,expense:b?.expense,photo:b?.photo,qr:b?.qr,nonce:nonce(),
-    lines:b?.items.length?b.items.map(i=>[i.title,fieldAmount(i.amount),i.issue]):[['',''],['','']],
-    target:fieldAmount(b?.qr||b?.total),
+
+function balanceView(p) {
+  const filter = p.filter || 0;
+  const meId = roomState.myMemberId;
+  const debts = roomState.balances.debts;
+
+  const renderGroup = (list, title, incoming) => {
+    if (!list.length) return '';
+    const linkTxt = incoming ? icon('Bell', 15) + 'Напомнить' : '';
+    return heading(title, linkTxt, incoming ? 'openRemind' : '') + section(list.map(d => {
+      const other = incoming ? d.from : d.to;
+      const otherObj = member(other);
+      const sbpHint = !incoming && otherObj.sbp?.phone ? `СБП: ${otherObj.sbp.bank || 'есть номер'}` : (incoming ? 'Отметить получение' : 'Нажмите для перевода');
+      return row(avatar(other), memberName(other), esc(sbpHint),
+        `<b class="money ${incoming ? 'pos' : 'neg'}">${money(d.amount)}</b>` + chevron,
+        `openPair:${d.from}:${d.to}:${d.amount}`);
+    }).join(''));
+  };
+
+  let body = '';
+  if (filter === 0) {
+    body = renderGroup(debts.filter(d => d.to === meId), 'Мне должны', true) +
+           renderGroup(debts.filter(d => d.from === meId), 'Я должен', false);
+  } else if (debts.length) {
+    body = section(debts.map(d =>
+      row(avatar(d.from), `${memberShort(d.from)} → ${memberShort(d.to)}`, '', amountSpan(d.amount) + chevron, `openPair:${d.from}:${d.to}:${d.amount}`)
+    ).join(''));
+  }
+
+  return heroCard(false) +
+    pendingSettlementsBlock() +
+    `<div class="section">${segments('balFilter', ['Мои долги', 'Вся комната'], filter)}</div>` +
+    (body || section(empty(filter ? 'Долгов нет' : 'У вас нет долгов'))) +
+    goBtn('newExpense', 'Добавить расход', 'Plus');
+}
+
+function pairView(p) {
+  const receiver = member(p.to);
+  const isReceiver = p.to === roomState.myMemberId || receiver.isGuest;
+  const sbp = receiver.sbp || {};
+  const sbpBlock = sbp.phone
+    ? `<div class="sbp-box"><div><small>СБП, ${esc(sbp.bank || 'по номеру')}</small><strong>${esc(sbp.phone)}</strong>${sbp.note ? `<small>${esc(sbp.note)}</small>` : ''}</div>
+       ${btn('copySbp:' + sbp.phone, icon('Copy', 16) + 'Копировать', 'copy-btn')}</div>`
+    : '';
+
+  return section(`<div class="line center">${avatar(p.from)} ${icon('ArrowRight', 24)} ${avatar(p.to)}</div>
+      <h2 class="wrap">${esc(memberShort(p.from))} → ${esc(memberShort(p.to))}</h2>
+      <strong class="big money">${money(p.debtAmount)}</strong>`, 'minihero') +
+    sbpBlock +
+    section(`
+      <label>Сумма, ₽
+        <input class="suminput" name="settleAmount" inputmode="decimal" maxlength="16" value="${esc(p.amountStr)}" required>
+      </label>
+      <label>Комментарий
+        <input name="settleNote" maxlength="80" placeholder="Например, Т-Банк" value="${esc(p.note || '')}">
+      </label>
+      ${errorBox}
+      <div class="actions">
+        ${action('submitSettle', isReceiver ? 'Деньги получены' : 'Я перевёл', 'Check', 'primary')}
+      </div>
+      ${isReceiver && !member(p.from).isGuest ? goBtn('openRemind:' + p.from, 'Напомнить в Telegram', 'Bell', '') : ''}
+    `, 'inset section');
+}
+
+function remindView(p) {
+  const meId = roomState.myMemberId;
+  const debtors = roomState.balances.debts.filter(d => d.to === meId);
+  if (!debtors.length) return section(empty('Вам никто не должен')) + goBtn('back', 'Назад', 'ArrowLeft', '');
+
+  const rows = debtors.map(d => {
+    const m = member(d.from);
+    const canSend = !m.isGuest;
+    const on = canSend && p.selected.includes(d.from);
+    const tail = `<span class="money amount">${money(d.amount)}</span>` + (canSend ? check(on) : '<small>гость</small>');
+    return row(avatar(d.from), m.name, canSend ? '' : 'Нет Telegram', tail, canSend ? 'remindToggle:' + d.from : '', `aria-pressed="${on}"`);
+  }).join('');
+
+  const resultHtml = p.result ? section(`
+    ${p.result.sent.length ? `<p class="sm pos">Отправлено: ${esc(p.result.sent.map(x => x.name).join(', '))}</p>` : ''}
+    ${p.result.failed.length ? `<p class="sm neg" style="margin-top:6px">Не доставлено: ${esc(p.result.failed.map(x => `${x.name} (${x.reason})`).join(', '))}</p>` : ''}
+    ${p.result.previews?.length && devMode ? `<div class="sep"></div><small style="white-space:pre-line;display:block">${esc(p.result.previews[0].text)}</small>` : ''}
+  `, 'inset section') : '';
+
+  const selectable = debtors.filter(d => !member(d.from).isGuest);
+  const allOn = selectable.length > 0 && selectable.every(d => p.selected.includes(d.from));
+
+  return heading('Кому напомнить', selectable.length > 1 ? (allOn ? 'Снять все' : 'Выбрать всех') : '', 'remindToggleAll') +
+    section(rows, 'compact') +
+    section(`
+      <form id="remindForm" autocomplete="off">
+        <label>Сообщение
+          <textarea name="remindMsg" maxlength="400" placeholder="Например: скиньте за пятницу, пожалуйста">${esc(p.message || '')}</textarea>
+        </label>
+        ${errorBox}
+        <div class="actions"><button type="submit" class="action primary">${icon('Bell', 18)}Отправить</button></div>
+      </form>
+    `, 'inset section') +
+    resultHtml;
+}
+
+function historyView(p) {
+  const filter = p.filter || 0;
+  const bills = roomState.bills.filter(b => b.status === 'committed').map(b => ({_type: 'bill', ts: b.committedAt || b.createdAt, data: b}));
+  const settles = roomState.settlements.filter(s => s.status !== 'rejected' && s.status !== 'deleted').map(s => ({_type: 'settlement', ts: s.confirmedAt || s.createdAt, data: s}));
+  const all = [...bills, ...settles].sort((a, b) => b.ts - a.ts);
+  const items = all.filter(x => filter === 0 || (filter === 1 ? x._type === 'bill' : x._type === 'settlement'));
+  return segments('histFilter', ['Все', 'Расходы', 'Возвраты'], filter) +
+    section(items.length ? items.map(historyRow).join('') : empty('История пуста.'));
+}
+
+function settlementDetailView(p) {
+  const s = roomState.settlements.find(x => x.id === p.id);
+  if (!s) return info('Запись не найдена.');
+  return section(`<div class="line center">${avatar(s.from)} ${icon('ArrowRight', 24)} ${avatar(s.to)}</div>
+    <h2 class="wrap">${esc(memberShort(s.from))} → ${esc(memberShort(s.to))}</h2>
+    <strong class="big money">${money(s.amount)}</strong>
+    <small>${s.status === 'confirmed' ? 'Подтверждён' : 'Ожидает подтверждения'}, ${formatDate(s.createdAt)}${s.note ? ', ' + esc(s.note) : ''}</small>`, 'minihero') +
+    goBtn('deleteSettle:' + s.id, 'Удалить запись о возврате', 'Trash2', 'danger');
+}
+
+function membersView(p) {
+  const r = roomState.room;
+  const inviteLink = botUsername
+    ? `https://t.me/${botUsername}?startapp=join_${r.inviteCode}`
+    : r.inviteCode;
+
+  const list = orderedMembers().map(m => {
+    const sbpTxt = m.sbp?.phone ? `СБП: ${m.sbp.bank || m.sbp.phone}` : (m.isGuest ? 'Гость' : '');
+    return row(avatar(m.id), memberLabel(m.id), esc(sbpTxt), '');
+  }).join('');
+
+  return heading('Пригласить') + section(`
+    <div class="invite-box" style="margin-top:0">${esc(inviteLink)}</div>
+    <div class="actions">
+      ${action('copyInvite', 'Копировать', 'Copy', 'primary')}
+      ${botUsername ? action('shareInvite', 'Поделиться', 'Share2', '') : ''}
+    </div>
+  `, 'inset') +
+  heading(`Участники (${roomState.members.length})`) + section(list, 'compact') +
+  section(`
+    <form id="addGuestForm" autocomplete="off">
+      <label>Добавить гостя
+        <input name="guestName" maxlength="40" placeholder="Имя" value="${esc(p.guestName || '')}" required>
+      </label>
+      <div class="actions"><button type="submit" class="action">${icon('UserPlus', 18)}Добавить</button></div>
+    </form>
+  `, 'inset section') +
+  heading('Настройки') + section(`
+    <div class="switch-row">
+      <strong>Взаимозачёт долгов</strong>
+      ${btn('toggleSimplify', '', 'pill-toggle', `aria-pressed="${r.simplifyDebts}" aria-label="Взаимозачёт долгов"`)}
+    </div>
+    <div class="sep" style="margin:0 15px"></div>
+    <div class="inset">
+      <form id="renameRoomForm" autocomplete="off">
+        <label>Название<input name="roomTitle" maxlength="60" value="${esc(p.roomTitle ?? r.title)}" required></label>
+        <div class="actions"><button type="submit" class="action">Сохранить</button></div>
+      </form>
+      <div class="sep"></div>
+      <p class="sm">${r.linkedChatId
+        ? 'Привязан групповой чат'
+        : `Привязать чат Telegram: /link ${r.inviteCode}`}</p>
+      ${r.linkedChatId ? goBtn('unlinkChat', 'Отвязать чат', '', 'danger') : ''}
+    </div>
+  `) + errorBox;
+}
+
+function sbpView(p) {
+  return section(`
+    <form id="sbpForm" autocomplete="off">
+      <label>Телефон<input name="phone" maxlength="32" placeholder="+7 999 123-45-67" value="${esc(p.phone)}"></label>
+      <label>Банк<input name="bank" maxlength="40" placeholder="Т-Банк, Сбер, Альфа" value="${esc(p.bank)}"></label>
+      <label>Комментарий<input name="note" maxlength="80" placeholder="Например, на карту" value="${esc(p.note)}"></label>
+      ${errorBox}
+      <div class="actions"><button type="submit" class="action primary">${icon('Check', 18)}Сохранить</button></div>
+    </form>
+  `, 'inset');
+}
+
+function uploadView(p) {
+  if (p.pending) {
+    return section(`<div class="scanning"><img alt="Чек" src="${esc(p.url)}"></div>
+      <h2 role="status">Читаю чек…</h2>`, 'minihero');
+  }
+  return section(`<img class="preview" alt="Фото чека" src="${esc(p.url)}">`, 'inset') +
+    errorBox +
+    goBtn('runScan', 'Распознать чек', 'ScanLine') +
+    goBtn('back', 'Отмена', '', '');
+}
+
+function photoView(p) {
+  return `<div class="fullshot"><img alt="Оригинал чека" src="${esc(p.url)}" class="${p.zoom ? 'zoom' : ''}"></div>
+    <div class="actions">${action('zoom', p.zoom ? 'Уменьшить' : 'Увеличить', p.zoom ? 'ZoomOut' : 'ZoomIn', '')}${action('back', 'Готово', 'Check')}</div>`;
+}
+
+function inviteBillView(p) {
+  const b = billById(p.billId);
+  if (!b) return info('Чек не найден') + goBtn('back', 'Назад', 'ArrowLeft', '');
+  const others = orderedMembers().filter(m => m.id !== roomState.myMemberId);
+  if (!others.length) {
+    return section(empty('В комнате пока нет других участников')) +
+      goBtn('copyBillLink:' + b.id, 'Скопировать ссылку на чек', 'Copy') +
+      goBtn('back', 'Назад', 'ArrowLeft', '');
+  }
+
+  const rows = others.map(m => {
+    const canSend = !m.isGuest;
+    const on = canSend && p.selected.includes(m.id);
+    const share = Number(b.shares[String(m.id)] || 0);
+    const sub = !canSend ? 'Нет Telegram' : (share > 0 ? `Уже отметил на ${money(share)}` : '');
+    const tail = canSend ? check(on) : '<small>гость</small>';
+    return row(avatar(m.id), m.name, esc(sub), tail, canSend ? 'invBillToggle:' + m.id : '', `aria-pressed="${on}"`);
+  }).join('');
+
+  const selectable = others.filter(m => !m.isGuest);
+  const allOn = selectable.length > 0 && selectable.every(m => p.selected.includes(m.id));
+  const resultHtml = p.result ? section(`
+    ${p.result.sent.length ? `<p class="sm pos">Отправлено: ${esc(p.result.sent.map(x => x.name).join(', '))}</p>` : ''}
+    ${p.result.failed.length ? `<p class="sm neg" style="margin-top:6px">Не доставлено: ${esc(p.result.failed.map(x => `${x.name} (${x.reason})`).join(', '))}</p>` : ''}
+    ${p.result.previews?.length && devMode ? `<div class="sep"></div><small style="white-space:pre-line;display:block">${esc(p.result.previews[0].text)}</small>` : ''}
+  `, 'inset section') : '';
+
+  return section(`<div class="between">${nameLine(b.title, b.unclaimedCount ? `Осталось ${b.unclaimedCount} поз.` : '')}${amountSpan(b.total)}</div>`, 'inset') +
+    heading('Кто был в чеке', selectable.length > 1 ? (allOn ? 'Снять все' : 'Выбрать всех') : '', 'invBillToggleAll') +
+    section(rows, 'compact') +
+    section(`
+      <form id="inviteBillForm" autocomplete="off">
+        <label>Сообщение
+          <textarea name="invBillMsg" maxlength="300" placeholder="Например: отметьте свои блюда">${esc(p.message || '')}</textarea>
+        </label>
+        ${errorBox}
+        <div class="actions"><button type="submit" class="action primary">${icon('Bell', 18)}Позвать</button></div>
+      </form>
+    `, 'inset section') +
+    resultHtml;
+}
+
+// ── Router & Render ──────────────────────────────────────────────────────
+const VIEWS = {
+  rooms: ['Комнаты', roomsView],
+  invite: ['Приглашение', inviteView],
+  home: ['Collector', homeView],
+  bills: ['Новый чек', billsView],
+  balance: ['Баланс', balanceView],
+  history: ['История', historyView],
+  expense: ['Расход', expenseView],
+  bill: ['Чек', billView],
+  dish: ['Кто делит?', dishView],
+  edit: ['Позиции чека', editReceiptView],
+  pair: ['Перевод', pairView],
+  remind: ['Напомнить', remindView],
+  inviteBill: ['Позвать в чек', inviteBillView],
+  settlement: ['Возврат', settlementDetailView],
+  members: ['Участники', membersView],
+  sbp: ['Реквизиты СБП', sbpView],
+  upload: ['Фото чека', uploadView],
+  photo: ['Оригинал чека', photoView],
+};
+
+function syncDevChrome() {
+  if (!devMode || !document.body) return;
+  document.body.dataset.devFrame = devFrame;
+  let bar = document.getElementById('collector-dev-bar');
+  if (!bar) {
+    bar = document.createElement('div');
+    bar.id = 'collector-dev-bar';
+    document.body.prepend(bar);
+    bar.addEventListener('click', ev => {
+      const b = ev.target.closest('button[data-dev]');
+      if (!b || busy) return;
+      const [kind, val] = b.dataset.dev.split(':');
+      if (kind === 'user') { sessionToken = null; boot(Number(val)); }
+      if (kind === 'frame') {
+        devFrame = val;
+        try { localStorage.setItem('collector_dev_frame', val); } catch {}
+        syncDevChrome();
+      }
+    });
+  }
+  bar.innerHTML = `<div class="dev-group"><span class="dev-label">Юзер</span>${
+    DEV_USERS.map(u => `<button type="button" data-dev="user:${u.id}" class="${meUser?.id === u.id ? 'on' : ''}">${esc(u.name)}</button>`).join('')
+  }</div><div class="dev-group"><span class="dev-label">Экран</span>${
+    DEV_FRAMES.map(([id, lbl]) => `<button type="button" data-dev="frame:${id}" class="${devFrame === id ? 'on' : ''}">${esc(lbl)}</button>`).join('')
+  }</div>`;
+
+  const stageWrap = root.parentElement;
+  let chrome = stageWrap?.querySelector('.tg-sim-chrome');
+  if (stageWrap && !chrome) {
+    chrome = document.createElement('div');
+    chrome.className = 'tg-sim-chrome';
+    stageWrap.prepend(chrome);
+    chrome.addEventListener('click', ev => {
+      if (ev.target.closest('button') && !busy && stack.length > 1) back();
+    });
+  }
+  if (chrome) {
+    const canBack = stack.length > 1;
+    chrome.innerHTML = `<button type="button">${canBack ? '‹ Назад' : 'Закрыть'}</button><span>Collector Mini App</span><span class="tg-sim-dots">•••</span>`;
+  }
+}
+
+function render(scrollPos = null) {
+  const p = route();
+  if (!p) return;
+  const inside = stack.length > 1;
+  const showNav = !inside && ['home', 'balance', 'history'].includes(p.view);
+  const priorPickScroll = stage.querySelector('.pick')?.scrollLeft || 0;
+  const detailsOpen = stage.querySelector('details')?.open;
+
+  let title = VIEWS[p.view][0];
+  if (p.view === 'expense' && p.editId) title = 'Изменить расход';
+  if (p.view === 'bill') {
+    const b = billById(p.id);
+    if (b) title = b.kind === 'expense' ? 'Расход' : 'Чек';
+  }
+  if (p.view === 'edit' && !p.billId) title = 'Новый чек';
+
+  const bodyHtml = VIEWS[p.view][1](p);
+  stage.innerHTML = header(title, inside) + `<main class="${showNav ? '' : 'bottom'}">${bodyHtml}</main>` + (showNav ? footer() : '');
+  syncDevChrome();
+
+  if (inside) tg?.BackButton?.show(); else tg?.BackButton?.hide();
+  const scrollTarget = (devMode && devFrame !== 'full') ? root : window;
+  if (scrollPos != null) scrollTarget.scrollTo(0, scrollPos);
+  else {
+    const pick = stage.querySelector('.pick');
+    if (pick) pick.scrollLeft = priorPickScroll;
+    const det = stage.querySelector('details');
+    if (det && detailsOpen) det.open = true;
+  }
+}
+
+function cleanupPage(p) {
+  if (p?.url) URL.revokeObjectURL(p.url);
+  if (p?.photoUrl) URL.revokeObjectURL(p.photoUrl);
+}
+function replace(nextStack) {
+  stack.forEach(cleanupPage);
+  stack = nextStack;
+  render(0);
+}
+function go(view, extra = {}) {
+  if (route()) route().scroll = (devMode && devFrame !== 'full') ? root.scrollTop : window.scrollY;
+  stack.push({view, ...extra});
+  render(0);
+}
+function tab(view) { replace([{view}]); }
+function back() {
+  if (stack.length < 2) return;
+  cleanupPage(stack.pop());
+  render(route().scroll || 0);
+}
+
+function launchScreen(text, retryBtn = true) {
+  stage.innerHTML = `<main class="first center">${logo}<h1>Collector</h1><p>${esc(text)}</p>
+    ${retryBtn ? action('retryAuth', 'Обновить', 'RotateCcw') : ''}</main>`;
+}
+
+// ── Boot & Sync ──────────────────────────────────────────────────────────
+async function openRoom(roomId, {focusBillId = null} = {}) {
+  setBusy(true);
+  try {
+    const data = await apiFetch('/api/rooms/' + encodeURIComponent(roomId));
+    applyRoomState(data);
+    try { localStorage.setItem('collector_last_room', roomId); } catch {}
+    if (focusBillId && billById(focusBillId)) {
+      replace([{view: 'home'}, {view: 'bill', id: focusBillId, personId: roomState.myMemberId, viewMode: 0}]);
+    } else {
+      tab('home');
+    }
+  } catch (err) {
+    notify(err.message);
+    replace([{view: 'rooms'}]);
+  } finally { setBusy(false); }
+}
+
+async function boot(devUserId = null) {
+  const isLocalhost = ['127.0.0.1', 'localhost'].includes(location.hostname);
+  if (!tg?.initData && !isLocalhost) {
+    launchScreen('Откройте Collector через бота в Telegram (команда /start в личке).', false);
+    return;
+  }
+  setBusy(true);
+  launchScreen('Открываю Collector…', false);
+  try {
+    let data;
+    if (tg?.initData) {
+      data = await apiFetch('/api/auth', {
+        method: 'POST',
+        headers: {'X-Telegram-Init-Data': tg.initData, 'X-Launch': launchParam},
+      });
+    } else {
+      let chosenId = devUserId;
+      if (!chosenId) {
+        try { chosenId = Number(localStorage.getItem('collector_dev_uid')) || 1001; } catch { chosenId = 1001; }
+      }
+      const u = DEV_USERS.find(x => x.id === chosenId) || DEV_USERS[0];
+      try { localStorage.setItem('collector_dev_uid', String(u.id)); } catch {}
+      data = await apiFetch('/api/dev-auth', {
+        method: 'POST',
+        body: {userId: u.id, name: u.name, launch: launchParam},
+      });
+    }
+    devMode = Boolean(data.devMode);
+    sessionToken = data.token;
+    meUser = data.user;
+    botUsername = data.botUsername || '';
+    rooms = data.rooms || [];
+    orphanDrafts = data.orphanDrafts || [];
+    disconnectStream();
+    pendingClaims.clear();
+    roomState = null;
+
+    if (data.invite) {
+      replace([{view: 'invite', invite: data.invite}]);
+    } else if (data.focusBill && data.focusBill.roomId == null) {
+      replace([{view: 'rooms'}, {view: 'bill', id: data.focusBill.id}]);
+    } else if (data.focusRoomId) {
+      setBusy(false);
+      return openRoom(data.focusRoomId, {focusBillId: data.focusBill?.id || null});
+    } else if (rooms.length === 1 && !orphanDrafts.length) {
+      setBusy(false);
+      return openRoom(rooms[0].id);
+    } else {
+      let lastId = null;
+      try { lastId = localStorage.getItem('collector_last_room'); } catch {}
+      if (lastId && rooms.some(r => r.id === lastId) && !orphanDrafts.length) {
+        setBusy(false);
+        return openRoom(lastId);
+      }
+      replace([{view: 'rooms'}]);
+    }
+  } catch (err) {
+    launchScreen(tg?.initData ? (err.message || 'Не удалось войти.') : 'Откройте Collector через бота в Telegram (команда /start в личке).', Boolean(tg?.initData));
+  } finally { setBusy(false); }
+}
+
+function disconnectStream() {
+  clearTimeout(streamSyncTimer);
+  streamSyncTimer = null;
+  if (roomStream) {
+    roomStream.close();
+    roomStream = null;
+  }
+  streamRoomId = null;
+}
+
+function connectStream(roomId) {
+  if (typeof EventSource === 'undefined' || !sessionToken || !roomId || document.hidden) return;
+  if (roomStream && streamRoomId === roomId && roomStream.readyState !== 2) return;
+  disconnectStream();
+  streamRoomId = roomId;
+  const url = `/api/rooms/${encodeURIComponent(roomId)}/stream?token=${encodeURIComponent(sessionToken)}`;
+  const es = new EventSource(url);
+  roomStream = es;
+  es.onmessage = () => {
+    if (roomStream !== es || pendingClaims.size > 0) return;
+    clearTimeout(streamSyncTimer);
+    streamSyncTimer = setTimeout(() => syncRoom(true), 120);
+  };
+  es.onerror = () => {
+    if (roomStream !== es) return;
+    es.close();
+    roomStream = null;
+    streamRoomId = null;
   };
 }
-function edit(p) {
-  const list=p.lines.map((l,i)=>`<div class="line receipt-input">
-    <input maxlength="80" data-line="${i}" data-part="0" aria-label="Позиция ${i+1}" placeholder="Название" value="${esc(l[0])}">
-    <input inputmode="decimal" maxlength="16" data-line="${i}" data-part="1" aria-label="Сумма позиции ${i+1}" placeholder="₽" value="${esc(l[1])}">
-    ${circle('removeLine:'+i,'Trash2','Удалить позицию '+(i+1))}</div>
-    ${l[2]?`<small class="lineissue">${icon('AlertTriangle',14)}${esc(l[2])}</small>`:''}`).join('');
-  const manual=p.id==null;
-  const rows=p.expense?'':`<div class="between"><strong>Позиции</strong><small>Сумма в ₽</small></div>
-    ${list}${button('addLine',icon('Plus',17)+'Добавить позицию','link')}<div class="sep"></div>
-    <div class="between"><b>Сумма позиций</b><strong class="money" id="subtotal"></strong></div>`;
-  const target=manual?'':`${!p.expense?'<div class="sep"></div>':''}
-    <label>${p.qr?'Итог из QR':p.expense?'Сумма расхода':'Итог чека'}, ₽
-      <input name="checkTotal" inputmode="decimal" maxlength="16" placeholder="0,00" value="${esc(p.target)}" ${p.qr?'readonly':''}></label>
-    ${!p.expense?'<div class="compare"><b id="match" aria-live="polite"></b></div>':''}`;
-  const fresh=p.conflict&&bill(p.id);
-  const conflict=fresh?info('В группе изменили расчёт. Сравните текущую версию с вашим вводом и выберите, какую оставить.')+
-    section(fresh.items.map(i=>row('',i.title,i.people.map(me).join(', '),amount(i.amount))).join('')+
-      row('','Итог в группе',fresh.byItem?'':fresh.people.map(me).join(', '),amount(fresh.total)),'compact')+
-    goButton('reloadEdit','Загрузить из группы вместо моих правок','RotateCcw',''):'';
-  return (p.photo?button('photo',icon('Image',18)+'Посмотреть оригинал','link invoice'):'')+
-    section(rows+target,'inset')+conflict+
-    info(manual?'Голосование появится в группе «'+state.groupLabel+'». Долги изменятся после вашего подтверждения.':
-      'После сохранения все отметки участников будут сброшены.')+
-    errorBox+goButton('saveLines',manual?'Создать голосование':p.conflict?'Заменить моими данными и сбросить отметки':'Сохранить и сбросить отметки','Check');
-}
-function updateMatch(p) {
-  if (p.expense) return;
-  const n=p.lines.reduce((a,l)=>a+(parse(l[1])||0),0);
-  stage.querySelector('#subtotal').textContent=money(n);
-  const node=stage.querySelector('#match');
-  if (!node) return;
-  const expected=parse(p.target), diff=expected-n;
-  node.className=!expected?'dim':diff?'neg':'pos';
-  node.textContent=!expected?'Сверьте итог с оригиналом':diff?
-    (diff>0?'Не хватает ':'Лишние ')+money(Math.abs(diff)):'Суммы совпадают';
-}
-function submitLines(p) {
-  const items=p.expense?[]:p.lines.filter(l=>l[0].trim()||l[1].trim())
-    .map(([text,value])=>({title:text.trim(),amount:parse(value)}));
-  if (!p.expense&&(!items.length||items.some(i=>!i.title||i.amount==null))) {
-    return warn('Введите название и сумму каждой позиции. У бесплатных позиций укажите 0.');
-  }
-  const total=p.id==null?sum(items):parse(p.target);
-  if (!total||total>9999999999) return warn('Проверьте итог. Он должен быть больше нуля и не превышать 99 999 999,99 ₽.');
-  if (!p.expense&&sum(items)!==total) return warn('Сверьте итог с суммой позиций.');
-  if (p.id==null) return send({action:'manual',items,total,nonce:p.nonce});
-  return mutate('edit',{items,total},p);
-}
-function submitExpense(p) {
-  const total=parse(p.value), title=p.title.trim();
-  if (!total) return warn('Введите сумму больше нуля. Например, 1 200,50');
-  if (!title) return warn('Укажите назначение расхода.');
-  const parts=split(total,p.people);
-  if (!p.people.some(id=>id!==state.me&&parts[id]>0)) return warn('Выберите хотя бы одного друга с ненулевой долей.');
-  return send({action:'expense',title,total,people:p.people,nonce:p.nonce});
-}
-function photo(p) {
-  return `<div class="fullshot"><img alt="Оригинал чека" src="${esc(p.url)}" class="${p.zoom?'zoom':''}"></div>`+
-    `<div class="actions">${action('zoom',p.zoom?'Уменьшить':'Увеличить',p.zoom?'ZoomOut':'ZoomIn','')+action('back','Готово','Check')}</div>`;
-}
-function upload(p) {
-  if (p.pending) return section(`<div class="scanning"><img alt="Чек" src="${esc(p.url)}"></div>
-    <h2 role="status">Распознаю позиции…</h2><small>Не закрывайте приложение до завершения.</small>`,'minihero');
-  return section(`<img class="preview" alt="Фото для распознавания" src="${esc(p.url)}">`,'inset')+
-    info('Бот распознает фото и отправит голосование в группу «'+state.groupLabel+'». Участники смогут открыть оригинал. Долги изменятся только после подтверждения.')+
-    errorBox+goButton('scan','Распознать и открыть голосование','ScanLine')+goButton('back','Отмена','','');
-}
-async function pickFile(file,input) {
-  const previous=picker;
-  if (!previous||previous.input!==input||previous.route!==route()||busy||!state||!file) return;
-  if (!file.size||file.size>10*1024*1024) return warn('Выберите непустое фото до 10 МБ.');
-  if (!['image/jpeg','image/webp','image/png'].includes(file.type)) return warn('Поддерживаются JPEG, PNG и WebP. Выберите другой снимок.');
-  const url=previous.url=URL.createObjectURL(file);
-  const image=new Image();
-  image.src=url;
+
+async function syncRoom(force = false) {
+  if (!roomState || busy || polling || document.hidden || pendingClaims.size > 0) return;
+  const p = route();
+  if (!p || !['home', 'balance', 'history', 'bill', 'dish'].includes(p.view)) return;
+  if (!force && Date.now() - lastRefresh < (roomStream ? 20000 : (p.view === 'bill' ? 4000 : 15000))) return;
+  const ctrl = new AbortController();
+  polling = ctrl;
+  lastRefresh = Date.now();
   try {
-    await image.decode();
-    if (previous!==picker||previous.route!==route()||busy) return;
-    if (image.naturalWidth*image.naturalHeight>28000000||Math.min(image.naturalWidth,image.naturalHeight)<30) {
-      return warn('Выберите снимок до 28 мегапикселей и не меньше 30 пикселей по короткой стороне.');
-    }
-    previous.url=null;
-    go('upload',{file,url});
-  } catch {
-    if (previous===picker&&previous.route===route()) warn('Не удалось открыть фото. Попробуйте выбрать другой снимок.');
-  } finally {
-    if (previous===picker) clearPicker();
-  }
-}
-function confirmPage(p) {
-  return section(`<h2 class="wrap">${esc(p.title)}</h2><p class="sm">${esc(p.message)}</p>`,'minihero')+
-    goButton('confirm',p.cta,'',p.action==='cancel'?'danger':'primary')+goButton('back','Назад к расчёту','','');
+    const data = await apiFetch('/api/rooms/' + encodeURIComponent(roomState.room.id), {signal: ctrl.signal});
+    if (polling !== ctrl) return;
+    applyRoomState(data);
+    render();
+  } catch {}
+  finally { if (polling === ctrl) polling = null; }
 }
 
+// ── Optimistic Claim Update (instant, conflict-free, rapid-click safe!) ──
+function optimisticSetClaim(billId, itemId, memberId, nextWeight) {
+  const b = billById(billId);
+  if (!b) return;
+  const item = b.items.find(i => i.id === itemId);
+  if (!item || item.amount <= 0) return;
 
-// Keep forms in memory. A suspended editor retains its original revision.
-const pages={
-  groups:['Выберите группу',groups],
-  home:['Collector',home],bills:['Чеки',bills],history:['История',history],balance:['Баланс',balances],
-  members:['Участники',members],detail:['Подробности',detail],pair:['Перевод',pair],pay:['Подтверждение',pay],
-  expense:['Новый расход',expense],edit:['Проверить чек',edit],dish:['Кто делит?',chooseDish],
-  bill:['Разделить чек',receipt],photo:['Оригинал чека',photo],upload:['Фото чека',upload],
-  confirm:['Подтверждение',confirmPage],
-};
-function titleFor(p) {
-  if (p.view==='bill'){
-    const b=bill(p.id);
-    if (b?.reviewing) return 'Проверка расчёта';
-    if (b?.expense) return 'Разделить расход';
-  }
-  if (p.view==='edit') {
-    if (p.expense) return 'Изменить сумму';
-    if (p.id==null) return 'Новый чек';
-  }
-  return pages[p.view][0];
-}
-function render(position=null) {
-  const p=route();
-  const inside=stack.length>1;
-  const focused=stage.querySelector(':focus')?.dataset.act;
-  const detailsOpen=stage.querySelector('details')?.open;
-  const priorScroll=stage.querySelector('.pick')?.scrollLeft || 0;
-  const html=pages[p.view][1](p);
-  const showNav=!inside&&p.view!=='groups';
-  stage.innerHTML=header(titleFor(p),inside)+`<main class="${showNav?'':'bottom'}">${html}</main>`+(showNav?footer():'');
-  if (p.view==='expense'||p.view==='dish') previewShares(p);
-  if (p.view==='edit') updateMatch(p);
-  if (inside) tg.BackButton?.show(); else tg.BackButton?.hide();
-  if (position!=null) {
-    window.scrollTo(0,position);
+  const weight = Math.max(0, nextWeight);
+  const key = `${billId}:${itemId}:${memberId}`;
+  const seq = ++claimSeq;
+  pendingClaims.set(key, {seq, billId, itemId, memberId, weight});
+
+  const idx = item.claims.findIndex(c => c.memberId === memberId);
+  if (weight <= 0) {
+    if (idx >= 0) item.claims.splice(idx, 1);
+  } else if (idx >= 0) {
+    item.claims[idx].weight = weight;
   } else {
-    const details=stage.querySelector('details');
-    if (details&&detailsOpen) details.open=true;
-    const pick=stage.querySelector('.pick');
-    if (pick) pick.scrollLeft=priorScroll;
-    if (focused) Array.from(stage.querySelectorAll('[data-act]')).find(el=>el.dataset.act===focused)?.focus({preventScroll:true});
+    item.claims.push({memberId, weight});
   }
+  recomputeLocalBill(b);
+  render();
+
+  apiFetch(`/api/bills/${encodeURIComponent(billId)}/claim`, {
+    method: 'POST',
+    body: {itemId, memberId, weight},
+  }).then(res => {
+    if (pendingClaims.get(key)?.seq === seq) pendingClaims.delete(key);
+    applyRoomState(res);
+    render();
+  }).catch(err => {
+    if (pendingClaims.get(key)?.seq === seq) pendingClaims.delete(key);
+    syncRoom(true);
+    notify(err.message);
+  });
 }
-function notify(text) {
-  clearTimeout(notify.timeout);
-  status.textContent=text;
-  if (text) notify.timeout=setTimeout(()=>status.textContent='',4500);
-}
-function warn(text) {
-  const box=stage.querySelector('.err');
-  if (box) {
-    box.textContent=text;
-    box.scrollIntoView({block:'nearest'});
-  } else notify(text);
-}
-function clearPage(p) {
-  if (p?.url) URL.revokeObjectURL(p.url);
-}
-function clearPicker() {
-  clearPage(picker);
-  if (picker) picker.input.value='';
-  picker=null;
-}
-function stopPolling() {
-  polling?.abort();
-  polling=null;
-}
-function replace(path) {
-  stopPolling();
-  clearPicker();
-  stack.forEach(clearPage);
-  stack=path;
-  render(0);
-}
-function go(view,extra={}) {
-  stopPolling();
-  clearPicker();
-  route().scroll=window.scrollY;
-  stack.push({view,...extra});
-  render(0);
-}
-function tab(view) {
-  replace([{view}]);
-}
-function back() {
-  if (stack.length<2) return;
-  stopPolling();
-  clearPicker();
-  clearPage(stack.pop());
-  render(route().scroll||0);
-}
-function openBill(id,replaceStack=false) {
-  if (!bill(id)) {
-    tab('bills');
-    notify('Откройте актуальный чек из списка.');
+
+// ── Action Handler ───────────────────────────────────────────────────────
+async function handleAction(parts) {
+  const [cmd, a, b, c, d] = parts;
+  const p = route();
+
+  if (cmd === 'retryAuth') return boot();
+  if (cmd === 'devSwitch') { sessionToken = null; return boot(Number(a)); }
+  if (cmd === 'back') return back();
+  if (cmd === 'tab') return tab(a);
+  if (cmd === 'theme') { appearance = appearance === 'dark' ? 'light' : 'dark'; applyTheme(); return render(); }
+  if (cmd === 'sbp') {
+    const s = meUser?.sbp || {phone: '', bank: '', note: ''};
+    return go('sbp', {phone: s.phone, bank: s.bank, note: s.note});
+  }
+  if (cmd === 'openRooms') {
+    disconnectStream();
+    setBusy(true);
+    try {
+      const data = await apiFetch('/api/me');
+      meUser = data.user; rooms = data.rooms; orphanDrafts = data.orphanDrafts;
+      replace([{view: 'rooms'}]);
+    } catch (err) { notify(err.message); }
+    finally { setBusy(false); }
     return;
   }
-  const opts={id,person:state.me,mode:0};
-  if (replaceStack) replace([{view:'bills'},{view:'bill',...opts}]);
-  else go('bill',opts);
-}
-function clearGroup() {
-  stopPolling();
-  lastRefresh=0;
-  clearPicker();
-  notify('');
-  stack.forEach(clearPage);
-  stack=[];
-  state=null;
-  names.clear();ids=[];
-  tg?.BackButton?.hide();
-}
-function launchScreen(text,recovery='') {
-  clearGroup();
-  const button=recovery==='groups'?action('groups','Выбрать другую группу'):
-    recovery==='retry'?action('retry','Обновить','RotateCcw'):'';
-  stage.innerHTML=`<main class="first center">${logo}<h1>Collector</h1><p>${esc(text)}</p>
-    ${button}</main>`;
-  window.scrollTo(0,0);
-}
-function applyTheme() {
-  root.dataset.theme=appearance;
-  document.documentElement.dataset.theme=appearance;
-}
-function install(data,choice) {
-  data.groupLabel = choice?.title === data.group ? choice.label :
-    state?.groupKey === data.groupKey && state.group === data.group ? state.groupLabel : data.group;
-  state=data;
-  names=new Map(data.people.map(user=>[user.id,user.name]));
-  ids=[...names.keys()];
-}
-class ServiceError extends Error {
-  constructor(code,message) {super(message);this.code=code}
-}
-// A launch selects the initial group only. Every scoped read or write pins the
-// selected key, even when two chats happen to have identical message IDs.
-const validKey = key=>typeof key==='string'&&/^[\x21-\x7e]+$/.test(key);
-async function request(path,data,controller=new AbortController(),group=state?.groupKey,me=state?.me) {
-  const scan=path==='/scan';
-  const selecting=path==='/api'&&data.action==='groups';
-  const initial=path==='/api'&&data.action==='state'&&group==null;
-  if (!validKey(group)&&!(group==null&&(initial||selecting))) throw new ServiceError(403);
-  const timer=setTimeout(()=>controller.abort(),scan?180000:30000);
-  try {
-    const response=await fetch(path,{
-      method:'POST',mode:'same-origin',cache:'no-store',credentials:'omit',redirect:'error',
-      referrerPolicy:'same-origin',signal:controller.signal,
-      headers:{
-        'X-Telegram-Init-Data':tg.initData,'X-Launch':launch,
-        ...(group==null?{}:{'X-Group':group}),
-        'Content-Type':scan?data.type:'application/json'
-      },
-      body:scan?data:JSON.stringify(data)
+  if (cmd === 'selectRoom') return openRoom(a);
+  if (cmd === 'roomsTab') { p.formTab = Number(a); return render(); }
+  if (cmd === 'openOrphan') return go('bill', {id: a});
+
+  if (cmd === 'acceptInvite' || cmd === 'claimGuest') {
+    setBusy(true);
+    try {
+      const payload = {inviteCode: p.invite.inviteCode};
+      if (cmd === 'claimGuest') payload.claimGuestId = Number(a);
+      const data = await apiFetch('/api/rooms/join', {method: 'POST', body: payload});
+      applyRoomState(data);
+      notify('Вы в комнате «' + data.room.title + '»');
+      tab('home');
+    } catch (err) { warn(err.message); }
+    finally { setBusy(false); }
+    return;
+  }
+
+  if (cmd === 'assignRoom') {
+    setBusy(true);
+    try {
+      const data = await apiFetch(`/api/bills/${encodeURIComponent(a)}/assign-room`, {method: 'POST', body: {roomId: b}});
+      orphanDrafts = orphanDrafts.filter(x => x.id !== a);
+      applyRoomState(data);
+      replace([{view: 'home'}, {view: 'bill', id: a, personId: roomState.myMemberId, viewMode: 0}]);
+      notify('Чек добавлен в комнату');
+    } catch (err) { notify(err.message); }
+    finally { setBusy(false); }
+    return;
+  }
+
+  if (!roomState) return;
+
+  if (cmd === 'members') return go('members', {roomTitle: roomState.room.title, guestName: ''});
+  if (cmd === 'copyInvite') {
+    const url = botUsername ? `https://t.me/${botUsername}?startapp=join_${roomState.room.inviteCode}` : roomState.room.inviteCode;
+    return copyText(url, 'Ссылка-приглашение скопирована');
+  }
+  if (cmd === 'shareInvite') {
+    const url = `https://t.me/${botUsername}?startapp=join_${roomState.room.inviteCode}`;
+    const shareUrl = `https://t.me/share/url?url=${encodeURIComponent(url)}&text=${encodeURIComponent('Присоединяйся к комнате «' + roomState.room.title + '» в Collector')}`;
+    if (tg?.openTelegramLink) tg.openTelegramLink(shareUrl); else window.open(shareUrl, '_blank');
+    return;
+  }
+  if (cmd === 'toggleSimplify') {
+    setBusy(true);
+    try {
+      const data = await apiFetch('/api/rooms/' + encodeURIComponent(roomState.room.id), {
+        method: 'PATCH', body: {simplifyDebts: !roomState.room.simplifyDebts},
+      });
+      applyRoomState(data);
+      render();
+    } catch (err) { warn(err.message); }
+    finally { setBusy(false); }
+    return;
+  }
+  if (cmd === 'unlinkChat') {
+    setBusy(true);
+    try {
+      const data = await apiFetch('/api/rooms/' + encodeURIComponent(roomState.room.id), {
+        method: 'PATCH', body: {unlinkChat: true},
+      });
+      applyRoomState(data);
+      notify('Групповой чат отвязан');
+      render();
+    } catch (err) { warn(err.message); }
+    finally { setBusy(false); }
+    return;
+  }
+
+  // Expense form actions
+  if (cmd === 'newExpense') {
+    const allIds = roomState.members.map(m => m.id);
+    return go('expense', {
+      value: '', title: '', payerMemberId: roomState.myMemberId, splitMode: 'equal',
+      selected: [...allIds], weights: Object.fromEntries(allIds.map(id => [id, 1])),
+      exacts: {}, notifyChat: false,
     });
-    if (!response.ok) {
-      const problem=await response.json().catch(()=>({}));
-      const hint=response.status===429?'Слишком много запросов. Попробуйте чуть позже.':
-        response.status===413?'Выберите фотографию меньшего размера.':'Не удалось выполнить запрос.';
-      throw new ServiceError(response.status,typeof problem.error==='string'?problem.error:hint);
-    }
-    if (path==='/photo') {
-      const image=await response.blob();
-      if (!['image/jpeg','image/webp','image/png'].includes(image.type)) throw new ServiceError(422,'Фото недоступно.');
-      return image;
-    }
-    const result=await response.json();
-    if (!Number.isSafeInteger(result?.me)||(me!=null&&result.me!==me)) throw new ServiceError(403);
-    if (selecting||(initial&&Array.isArray(result.groups))) {
-      if (!Array.isArray(result.groups)||result.groups.some(g=>!validKey(g?.key)||typeof g.title!=='string')) {
-        throw new ServiceError(500,'Не удалось получить список групп.');
-      }
-      return {me:result.me,groups:result.groups.map(({key,title})=>({key,title}))};
-    }
-    if (!validKey(result.groupKey)||(group!=null&&result.groupKey!==group)) throw new ServiceError(403);
-    if (typeof result.group!=='string'||!Array.isArray(result.people)||!Array.isArray(result.drafts)||
-        !Array.isArray(result.debts)||!Array.isArray(result.history)) throw new ServiceError(500,'Недоступны данные группы.');
-    return result;
-  } finally {clearTimeout(timer)}
-}
-const loadState = controller=>request('/api',{action:'state'},controller);
-const unauth = err=>[401,403].includes(err.code);
-function problemText(err) {
-  if (unauth(err)) return 'Не удалось подтвердить доступ. Выберите другую группу или откройте /app в нужном чате.';
-  if (err instanceof ServiceError) return err.message;
-  return 'Нет ответа от сервера. Проверьте соединение и обновите данные.';
-}
-function setBusy(next) {
-  busy=next;
-  stage.setAttribute('aria-busy',String(next));
-  stage.inert=next;
-}
-function showGroups({me,groups}) {
-  // Disambiguate only the caller's visible groups, without exposing Telegram IDs.
-  const byTitle = new Map();
-  for (const g of groups) {
-    const title=g.title.trim().toLowerCase();
-    if (!byTitle.has(title)) byTitle.set(title,[]);
-    byTitle.get(title).push(g);
   }
-  for (const same of byTitle.values()) {
-    same.forEach((g,i)=>{g.label=same.length>1 ? g.title+' · №'+(i+1) : g.title});
+  if (cmd === 'editExpense') {
+    const bill = billById(a);
+    if (!bill) return;
+    const sel = bill.splits.map(s => s.memberId);
+    const weights = Object.fromEntries(roomState.members.map(m => [m.id, 1]));
+    const exacts = {};
+    for (const s of bill.splits) {
+      weights[s.memberId] = s.weight || 1;
+      exacts[s.memberId] = fieldAmount(s.exactAmount ?? s.computedAmount);
+    }
+    return go('expense', {
+      editId: bill.id, value: fieldAmount(bill.total), title: bill.title,
+      payerMemberId: bill.payerMemberId, splitMode: bill.splitMode,
+      selected: sel, weights, exacts, notifyChat: false,
+      hadPhoto: Boolean(bill.hasPhoto), removePhoto: false, photoFile: null, photoUrl: null,
+    });
   }
-  const current=groups.find(g=>g.key===state?.groupKey);
-  if (state&&!current) clearGroup();
-  if (state&&current.title===state.group) state.groupLabel=current.label;
-  if (!state) return replace([{view:'groups',me,groups}]);
-  if (route().view==='groups') {
-    Object.assign(route(),{me,groups});
+  if (cmd === 'expPickPhoto') {
+    const input = root.querySelector('#gallery');
+    picker = {input, route: p, mode: 'expense'};
+    input.value = '';
+    input.click();
+    return;
+  }
+  if (cmd === 'expClearPhoto') {
+    if (p.photoUrl) URL.revokeObjectURL(p.photoUrl);
+    p.photoFile = null;
+    p.photoUrl = null;
+    p.removePhoto = true;
     return render();
   }
-  go('groups',{me,groups});
-}
-async function listGroups() {
-  if (busy||!tg?.initData) return;
-  stopPolling();
-  clearPicker();
-  notify('');
-  setBusy(true);
-  try {
-    showGroups(await request('/api',{action:'groups'},undefined,state?.groupKey,state?.me??route()?.me));
-  } catch(err) {
-    if (unauth(err)||!state) launchScreen(problemText(err),'groups');
-    else notify(problemText(err));
-  } finally {setBusy(false)}
-}
-function selectGroup(index) {
-  const p=route();
-  if (p?.view!=='groups'||!Number.isInteger(index)||!p.groups[index]) return;
-  const key=p.groups[index].key;
-  if (state?.groupKey===key) return back();
-  return start(key,p.me,p.groups[index]);
-}
-async function start(key,me,choice) {
-  if (busy) return;
-  if (!tg?.initData) {
-    launchScreen('В группе Telegram отправьте /app и нажмите кнопку бота, чтобы открыть общие расходы.');
+  if (cmd === 'expMode') {
+    p.splitMode = ['equal', 'shares', 'exact'][Number(a)];
+    if (p.splitMode === 'exact') p.selected = roomState.members.map(m => m.id);
+    return render();
+  }
+  if (cmd === 'expToggle') {
+    const id = Number(a);
+    p.selected = p.selected.includes(id) ? p.selected.filter(x => x !== id) : [...p.selected, id];
+    return render();
+  }
+  if (cmd === 'expToggleAll') {
+    p.selected = p.selected.length === roomState.members.length ? [] : roomState.members.map(m => m.id);
+    return render();
+  }
+  if (cmd === 'expShare') {
+    const id = Number(a), delta = Number(b);
+    const cur = p.weights[id] || 1;
+    p.weights[id] = Math.max(1, Math.min(99, cur + delta));
+    return render();
+  }
+
+  // Receipt camera / gallery / manual
+  if (cmd === 'newReceipt') return go('bills');
+  if (cmd === 'camera' || cmd === 'gallery') {
+    const input = root.querySelector('#' + cmd);
+    picker = {input, route: p};
+    input.value = '';
+    input.click();
     return;
   }
-  setBusy(true);
-  launchScreen(key?'Открываю группу…':'Открываю расходы группы…');
-  try {
-    const data=await request('/api',{action:'state'},undefined,key,me);
-    if (data.groups) return showGroups(data);
-    install(data,choice);
-    if (!key&&state.focus!=null) openBill(state.focus,true);
-    else if (!key&&launch.startsWith('receipt_')) {
-      tab('bills');
-      notify('Чек из ссылки уже закрыт или истёк срок голосования. Проверьте историю.');
-    } else tab('home');
-    if (state.notice) notify(state.notice);
-  } catch(err) {
-    launchScreen(problemText(err),unauth(err)||key?'groups':'retry');
-  } finally {setBusy(false)}
-}
-async function refreshAfterConflict(error) {
-  const old=route();
-  try {
-    install(await loadState());
-  } catch(err) {
-    if (unauth(err)) launchScreen(problemText(err),'groups');
-    else notify(problemText(error)+' Обновите данные.');
+  if (cmd === 'runScan') {
+    p.pending = true;
+    render(0);
+    setBusy(true);
+    try {
+      const data = await apiFetch('/api/scan', {
+        method: 'POST', rawBody: p.file, contentType: p.file.type,
+        headers: {'X-Room-Id': roomState.room.id}, timeout: 120000,
+      });
+      applyRoomState(data);
+      replace([{view: 'home'}, {view: 'bill', id: data.bill.id, personId: roomState.myMemberId, viewMode: 0}]);
+      notify(data.duplicate ? 'Этот чек уже был загружен' : (data.bill.source === 'fns' ? 'Чек загружен из ФНС ✓' : 'Чек распознан'));
+    } catch (err) {
+      p.pending = false;
+      render(0);
+      warn(err.message);
+    } finally { setBusy(false); }
     return;
   }
-  if (old.view==='pay') tab('balance');
-  else if (['upload','expense'].includes(old.view)||(old.view==='edit'&&old.id==null)) tab('history');
-  else if (old.id!=null&&!bill(old.id)) tab('bills');
-  else if (old.view==='edit'&&old.id!=null&&!bill(old.id).reviewing) {
-    old.conflict=true;
-    old.revision=bill(old.id).revision;
-    render();
-  } else if (['edit','confirm','dish'].includes(old.view)&&old.id!=null) back();
-  else render();
-  notify(problemText(error));
-}
-async function send(payload,endpoint='/api') {
-  if (busy) return;
-  stopPolling();
-  setBusy(true);
-  const old=route();
-  const scan=endpoint==='/scan';
-  const action=payload.action;
-  if (scan) {old.pending=true;render(0)}
-  try {
-    const result=await request(endpoint,payload);
-    if (endpoint==='/photo') {
-      go('photo',{url:URL.createObjectURL(result)});
-      return;
-    }
-    install(result);
-    let feedback='';
-    if (scan||action==='expense'||action==='manual') {
-      if (state.focus!=null) openBill(state.focus,true);
-      else tab('bills');
-      feedback=state.focus!=null?'Голосование открыто в группе':'Список чеков обновлён';
-    } else if (action==='save'||action==='settle') {
-      tab('balance');
-      feedback=action==='save'?'Расчёт завершён':'Возврат учтён';
-    } else if (action==='cancel') {
-      tab('bills');feedback='Расчёт отменён';
-    } else if (['dish','edit','confirm'].includes(old.view)) {
-      back();
-    } else {
-      render(['review','reopen'].includes(action)?0:null);
-      if (action==='state') feedback='Данные обновлены';
-    }
-    if (state.notice||feedback) notify(state.notice||feedback);
-  } catch(err) {
-    if (unauth(err)) return launchScreen(problemText(err),'groups');
-    if (scan) {old.pending=false;render(0)}
-    if (err.code===409) await refreshAfterConflict(err);
-    else warn(problemText(err));
-  } finally {setBusy(false)}
-}
-function mutate(action,extra={},source=bill(route().id)) {
-  if (!source) return notify('Расчёт уже закрыт.');
-  return send({action,id:source.id,revision:source.revision,...extra});
-}
-// A background read never overwrites a form, a newer vote or an acknowledgement.
-async function sync(force=false) {
-  if (!state||busy||polling||document.hidden) return;
-  const p=route();
-  if (p.view!=='bill'&&stack.length>1) return;
-  if (!force&&Date.now()-lastRefresh<(p.view==='bill'?7000:22000)) return;
-  const active=new AbortController();
-  polling=active;lastRefresh=Date.now();
-  try {
-    const updated=await loadState(active);
-    if (active!==polling||p!==route()||busy) return;
-    const different=['group','people','drafts','version'].some(key=>JSON.stringify(state[key])!==JSON.stringify(updated[key]));
-    if (!different) return;
-    const before=p.view==='bill'&&bill(p.id);
-    install(updated);
-    const current=p.view==='bill'&&bill(p.id);
-    if (before&&!current) {tab('bills');notify('Расчёт закрыт или истёк.');return}
-    if (current&&!names.has(p.person)) p.person=state.me;
-    render(current&&before&&current.reviewing!==before.reviewing?0:null);
-  } catch(err) {
-    if (active!==polling) return;
-    if (unauth(err)) launchScreen(problemText(err),'groups');
-    else if (p.view==='bill') notify('Не удалось обновить чек. Нажмите «Обновить».');
-  } finally {
-    if (active===polling) polling=null;
+  if (cmd === 'manualReceipt') {
+    return go('edit', {billId: null, title: 'Чек', lines: [{name: '', amount: ''}, {name: '', amount: ''}], adjStr: '', hasPhoto: false});
   }
-}
-
-
-function handle(cmd,a,z) {
-  const p=route();
-  const b=bill(p.id);
-  const k=Number(a);
-  switch(cmd) {
-    case 'back':return back();
-    case 'tab':return tab(a);
-    case 'theme':appearance=appearance==='dark'?'light':'dark';applyTheme();return render();
-    case 'refresh':return send({action:'state'});
-    case 'members':return go('members');
-    case 'filter':p.filter=k;return render();
-    case 'expense':return go('expense',{value:'',title:'',people:[state.me],nonce:nonce()});
-    case 'person':p.people=toggle(p.people,k);return render();
-    case 'allPeople':p.people=p.people.length===ids.length?[]:[...ids];return render();
-    case 'detail':return go('detail',{id:k});
-    case 'pair':{
-      const d=state.debts.find(d=>d.from===k&&d.to===Number(z));
-      if (d) go('pair',{d,version:state.version});
-      return;
-    }
-    case 'pay':if (p.d.to===state.me) go('pay',{d:p.d,version:p.version});return;
-    case 'settle':return send({action:'settle',from:p.d.from,version:p.version});
-    case 'camera':
-    case 'gallery':{
-      clearPicker();
-      const input=root.querySelector('#'+cmd);
-      picker={input,route:p};
-      return input.click();
-    }
-    case 'scan':return send(p.file,'/scan');
-    case 'photo':return send({id:p.id},'/photo');
-    case 'zoom':p.zoom=!p.zoom;return render();
-    case 'manual':return go('edit',editData());
-    case 'addLine':
-      if (p.lines.length>=200) return warn('В одном чеке может быть не больше 200 позиций.');
-      p.lines.push(['','']);
+  if (cmd === 'openBill') {
+    return go('bill', {id: a, personId: roomState.myMemberId, viewMode: 0});
+  }
+  if (cmd === 'refreshBill') {
+    setBusy(true);
+    try {
+      const data = await apiFetch('/api/rooms/' + encodeURIComponent(roomState.room.id));
+      applyRoomState(data);
       render();
-      stage.querySelector(`[data-line="${p.lines.length-1}"]`)?.focus();
-      return;
-    case 'removeLine':
-      p.lines.splice(k,1);
-      if (!p.lines.length) p.lines.push(['','']);
-      return render();
-    case 'saveLines':return submitLines(p);
-    case 'reloadEdit':
-      Object.assign(p,editData(b),{conflict:false});
-      return render(0);
-    case 'bill':return openBill(k);
-    case 'edit':if (b&&owner(b)) go('edit',editData(b));return;
-    case 'modeView':p.mode=k;return render();
-    case 'selectPerson':p.person=k;return render();
-    case 'claim':{
-      const id=owner(b)?p.person:state.me;
-      return mutate('claim',{index:k,people:toggle(b.items[k].people,id)});
+      notify('Обновлено');
+    } catch (err) { notify(err.message); }
+    finally { setBusy(false); }
+    return;
+  }
+  if (cmd === 'billSubView') { p.viewMode = Number(a); return render(); }
+  if (cmd === 'billPerson') { p.personId = Number(a); return render(); }
+  if (cmd === 'openDish') return go('dish', {billId: a, itemId: Number(b)});
+
+  if (cmd === 'toggleClaim') {
+    const bill = billById(a), itId = Number(b), memId = Number(c);
+    const it = bill?.items.find(x => x.id === itId);
+    const cur = it?.claims.find(x => x.memberId === memId)?.weight || 0;
+    return optimisticSetClaim(a, itId, memId, cur > 0 ? 0 : 1);
+  }
+  if (cmd === 'stepClaim') {
+    return optimisticSetClaim(a, Number(b), Number(c), Number(d));
+  }
+
+  if (cmd === 'billMode') {
+    const billId = a, nextMode = Number(b) === 0 ? 'items' : 'equal';
+    setBusy(true);
+    try {
+      const data = await apiFetch(`/api/bills/${encodeURIComponent(billId)}`, {method: 'PATCH', body: {splitMode: nextMode}});
+      applyRoomState(data);
+      render();
+    } catch (err) { warn(err.message); }
+    finally { setBusy(false); }
+    return;
+  }
+  if (cmd === 'toggleEq' || cmd === 'toggleEqAll') {
+    const bill = billById(a);
+    if (!bill) return;
+    let ids = bill.splits.map(s => s.memberId);
+    if (cmd === 'toggleEqAll') ids = ids.length === roomState.members.length ? [roomState.myMemberId] : roomState.members.map(m => m.id);
+    else {
+      const tid = Number(b);
+      ids = ids.includes(tid) ? ids.filter(x => x !== tid) : [...ids, tid];
+      if (!ids.length) return warn('Должен остаться хотя бы один участник.');
     }
-    case 'participant':return mutate('participants',{people:toggle(b.people,k)});
-    case 'setAll':return mutate('participants',{people:ids.every(id=>b.people.includes(id))?[]:ids});
-    case 'dish':{
-      const item=b.items[k];
-      return go('dish',{id:p.id,index:k,revision:b.revision,title:item.title,value:item.amount,people:[...item.people]});
+    setBusy(true);
+    try {
+      const data = await apiFetch(`/api/bills/${encodeURIComponent(a)}`, {
+        method: 'PATCH', body: {splitMode: 'equal', splits: ids.map(id => ({memberId: id}))},
+      });
+      applyRoomState(data);
+      render();
+    } catch (err) { warn(err.message); }
+    finally { setBusy(false); }
+    return;
+  }
+  if (cmd === 'tipPct' || cmd === 'tipGap' || cmd === 'tipCustom') {
+    const bill = billById(a);
+    if (!bill) return;
+    let adj = 0, label = '';
+    if (cmd === 'tipPct') {
+      const pct = Number(b);
+      adj = pct ? Math.round(bill.subtotal * pct / 100) : 0;
+      label = pct ? `Чаевые ${pct}%` : '';
+    } else if (cmd === 'tipGap') {
+      adj = Number(b);
+      label = adj > 0 ? 'Чаевые / доплата' : 'Скидка';
+    } else {
+      const raw = prompt('Введите сумму чаевых (например, 500) или скидки со знаком минус (например, -300):', fieldAmount(bill.adjustmentAmount || 0));
+      if (raw === null) return;
+      const parsed = parseRubles(raw, {allowZero: true, allowNegative: true});
+      if (parsed === null) return warn('Некорректная сумма.');
+      adj = parsed;
+      label = adj > 0 ? 'Чаевые' : (adj < 0 ? 'Скидка' : '');
     }
-    case 'saveDish':return mutate('claim',{index:p.index,people:p.people},p);
-    case 'cancel':return go('confirm',{id:b.id,revision:b.revision,action:'cancel',
-      title:b.expense?'Отменить расход?':'Отменить чек?',message:b.title+' · Отметки всех участников исчезнут. Баланс останется прежним.',
-      cta:'Да, отменить'});
-    case 'mode':return go('confirm',{id:b.id,revision:b.revision,action:'mode',
-      title:b.byItem?'Разделить поровну?':'Вернуться к позициям?',
-      message:b.byItem?'Проверьте состав участников после переключения. Вы сможете добавить или убрать людей.':
-        'У каждого блюда будут свои участники. Проверьте отметки перед расчётом.',cta:b.byItem?'Разделить поровну':'К позициям'});
-    case 'confirm':return mutate(p.action,{},p);
-    case 'review':{
-      if (!b.byItem&&!b.people.length) return warn('Выберите участников расчёта.');
-      if (b.expense&&!hasDebt(b)) return warn('Выберите хотя бы одного друга с ненулевой долей.');
-      const missing=receiptProgress(b).missing;
-      if (b.byItem&&missing.length) {
-        const labels=missing.slice(0,2).map(i=>'«'+i.title+'»').join(', ');
-        return warn('Выберите участников для '+labels+(missing.length>2?' и ещё '+(missing.length-2)+' поз.':'.'));
+    setBusy(true);
+    try {
+      const data = await apiFetch(`/api/bills/${encodeURIComponent(a)}`, {
+        method: 'PATCH', body: {adjustmentAmount: adj, adjustmentLabel: label},
+      });
+      applyRoomState(data);
+      render();
+    } catch (err) { warn(err.message); }
+    finally { setBusy(false); }
+    return;
+  }
+  if (cmd === 'restoreItem') {
+    setBusy(true);
+    try {
+      const data = await apiFetch(`/api/bills/${encodeURIComponent(a)}`, {
+        method: 'PATCH', body: {restoreItemId: Number(b)},
+      });
+      applyRoomState(data);
+      render();
+      notify('Позиция возвращена в чек');
+    } catch (err) { warn(err.message); }
+    finally { setBusy(false); }
+    return;
+  }
+
+  // Edit receipt items
+  if (cmd === 'editReceipt') {
+    const bill = billById(a);
+    if (!bill) return;
+    return go('edit', {
+      billId: bill.id, title: bill.title, hasPhoto: bill.hasPhoto,
+      adjStr: bill.adjustmentAmount ? fieldAmount(bill.adjustmentAmount) : '',
+      lines: bill.items.length ? bill.items.map(i => ({id: i.id, name: i.name, note: i.note || '', amount: fieldAmount(i.amount)})) : [{name: '', amount: ''}],
+    });
+  }
+  if (cmd === 'addEditLine') { p.lines.push({name: '', amount: ''}); render(); return; }
+  if (cmd === 'removeEditLine') {
+    p.lines.splice(Number(a), 1);
+    if (!p.lines.length) p.lines.push({name: '', amount: ''});
+    return render();
+  }
+  if (cmd === 'saveReceiptEdit') {
+    const cleanItems = p.lines
+      .filter(l => l.name.trim() || l.amount.trim())
+      .map(l => ({id: l.id, name: l.name.trim(), note: l.note || '', amount: parseRubles(l.amount, {allowZero: true})}));
+    if (!cleanItems.length || cleanItems.some(i => !i.name || i.amount == null)) {
+      return warn('Заполните название и сумму каждой позиции.');
+    }
+    const adj = p.adjStr.trim() ? parseRubles(p.adjStr, {allowZero: true, allowNegative: true}) : 0;
+    if (adj === null) return warn('Проверьте сумму чаевых/скидки.');
+    const title = (p.title || '').trim() || 'Чек';
+    setBusy(true);
+    try {
+      if (p.billId) {
+        const data = await apiFetch(`/api/bills/${encodeURIComponent(p.billId)}`, {
+          method: 'PATCH', body: {title, items: cleanItems, adjustmentAmount: adj},
+        });
+        applyRoomState(data);
+        back();
+        notify('Чек обновлён');
+      } else {
+        const data = await apiFetch(`/api/rooms/${encodeURIComponent(roomState.room.id)}/receipts/manual`, {
+          method: 'POST', body: {title, items: cleanItems, adjustmentAmount: adj},
+        });
+        applyRoomState(data);
+        replace([{view: 'home'}, {view: 'bill', id: data.bill.id, personId: roomState.myMemberId, viewMode: 0}]);
+        notify('Чек создан');
       }
-      return mutate('review');
-    }
-    case 'reopen':return mutate('reopen');
-    case 'save':return mutate('save');
+    } catch (err) { warn(err.message); }
+    finally { setBusy(false); }
+    return;
+  }
+
+  if (cmd === 'commitBill') {
+    setBusy(true);
+    try {
+      const data = await apiFetch(`/api/bills/${encodeURIComponent(a)}/commit`, {method: 'POST', body: {}});
+      applyRoomState(data);
+      tab('balance');
+      notify('Записано в баланс ✓');
+    } catch (err) { warn(err.message); }
+    finally { setBusy(false); }
+    return;
+  }
+  if (cmd === 'reopenBill') {
+    setBusy(true);
+    try {
+      const data = await apiFetch(`/api/bills/${encodeURIComponent(a)}/reopen`, {method: 'POST', body: {}});
+      applyRoomState(data);
+      render();
+      notify('Чек возвращён в черновик');
+    } catch (err) { warn(err.message); }
+    finally { setBusy(false); }
+    return;
+  }
+  if (cmd === 'deleteBill') {
+    if (!confirm('Удалить эту запись? Баланс пересчитается автоматически.')) return;
+    setBusy(true);
+    try {
+      const data = await apiFetch(`/api/bills/${encodeURIComponent(a)}`, {method: 'DELETE'});
+      applyRoomState(data);
+      notify('Удалено');
+      if (roomState) tab('home'); else replace([{view: 'rooms'}]);
+    } catch (err) { warn(err.message); }
+    finally { setBusy(false); }
+    return;
+  }
+  if (cmd === 'shareChat') {
+    setBusy(true);
+    try {
+      await apiFetch(`/api/bills/${encodeURIComponent(a)}/share-chat`, {method: 'POST', body: {}});
+      notify('Отправлено в чат');
+    } catch (err) { warn(err.message); }
+    finally { setBusy(false); }
+    return;
+  }
+  if (cmd === 'notifyBill') {
+    const bill = billById(a);
+    if (!bill) return;
+    const claimedMids = new Set(bill.items.flatMap(it => it.claims.map(c => c.memberId)));
+    const eligible = orderedMembers().filter(m => m.id !== roomState.myMemberId && !m.isGuest);
+    const unclaimed = eligible.filter(m => !claimedMids.has(m.id));
+    const selected = (unclaimed.length ? unclaimed : eligible).map(m => m.id);
+    return go('inviteBill', {billId: a, selected, message: '', result: null});
+  }
+  if (cmd === 'invBillToggle') {
+    const id = Number(a);
+    p.selected = p.selected.includes(id) ? p.selected.filter(x => x !== id) : [...p.selected, id];
+    return render();
+  }
+  if (cmd === 'invBillToggleAll') {
+    const ids = orderedMembers().filter(m => m.id !== roomState.myMemberId && !m.isGuest).map(m => m.id);
+    p.selected = p.selected.length === ids.length ? [] : ids;
+    return render();
+  }
+  if (cmd === 'copyBillLink') {
+    const url = botUsername
+      ? `https://t.me/${botUsername}?startapp=bill_${a}`
+      : `${location.origin}/?launch=bill_${a}`;
+    return copyText(url, 'Ссылка на чек скопирована');
+  }
+  if (cmd === 'photo') {
+    const bid = a || p.billId || p.id;
+    setBusy(true);
+    try {
+      const blob = await apiFetch(`/api/bills/${encodeURIComponent(bid)}/photo`);
+      go('photo', {url: URL.createObjectURL(blob), zoom: false});
+    } catch (err) { notify(err.message); }
+    finally { setBusy(false); }
+    return;
+  }
+  if (cmd === 'zoom') { p.zoom = !p.zoom; return render(); }
+
+  // Balances & settlements
+  if (cmd === 'balFilter' || cmd === 'histFilter') { p.filter = Number(a); return render(); }
+  if (cmd === 'openPair') {
+    const amt = Number(c);
+    return go('pair', {from: Number(a), to: Number(b), debtAmount: amt, amountStr: fieldAmount(amt), note: ''});
+  }
+  if (cmd === 'openRemind') {
+    const meId = roomState.myMemberId;
+    const debtors = roomState.balances.debts.filter(d => d.to === meId && !member(d.from).isGuest);
+    const singleId = a ? Number(a) : null;
+    const selected = singleId ? [singleId] : debtors.map(d => d.from);
+    return go('remind', {selected, message: '', result: null});
+  }
+  if (cmd === 'remindToggle') {
+    const id = Number(a);
+    p.selected = p.selected.includes(id) ? p.selected.filter(x => x !== id) : [...p.selected, id];
+    return render();
+  }
+  if (cmd === 'remindToggleAll') {
+    const meId = roomState.myMemberId;
+    const ids = roomState.balances.debts.filter(d => d.to === meId && !member(d.from).isGuest).map(d => d.from);
+    p.selected = p.selected.length === ids.length ? [] : ids;
+    return render();
+  }
+  if (cmd === 'copySbp') return copyText(a, 'Номер СБП скопирован');
+  if (cmd === 'submitSettle') {
+    const amt = parseRubles(p.amountStr);
+    if (!amt) return warn('Укажите сумму возврата больше нуля.');
+    setBusy(true);
+    try {
+      const data = await apiFetch(`/api/rooms/${encodeURIComponent(roomState.room.id)}/settlements`, {
+        method: 'POST', body: {fromMemberId: p.from, toMemberId: p.to, amount: amt, note: p.note || ''},
+      });
+      applyRoomState(data);
+      tab('balance');
+      notify(data.settlement.status === 'confirmed' ? 'Возврат учтён ✓' : 'Запрос отправлен получателю');
+    } catch (err) { warn(err.message); }
+    finally { setBusy(false); }
+    return;
+  }
+  if (cmd === 'openSettlement') return go('settlement', {id: a});
+  if (cmd === 'confirmSettle' || cmd === 'rejectSettle' || cmd === 'deleteSettle') {
+    const actionName = cmd === 'confirmSettle' ? 'confirm' : (cmd === 'rejectSettle' ? 'reject' : 'delete');
+    setBusy(true);
+    try {
+      const data = await apiFetch(`/api/settlements/${encodeURIComponent(a)}/respond`, {method: 'POST', body: {action: actionName}});
+      applyRoomState(data);
+      if (route().view === 'settlement') back(); else render();
+      notify(actionName === 'confirm' ? 'Перевод подтверждён ✓' : 'Обновлено');
+    } catch (err) { notify(err.message); }
+    finally { setBusy(false); }
+    return;
   }
 }
-stage.addEventListener('input',event=>{
-  const el=event.target,p=route();
-  if (!state||!p||el.isConnected===false) return;
-  const box=stage.querySelector('.err');
-  if (box) box.textContent='';
-  if (p.view==='expense') {
-    if (el.name==='amount') p.value=el.value;
-    if (el.name==='title') p.title=el.value;
-    previewShares(p);
+
+// ── DOM Events ───────────────────────────────────────────────────────────
+stage.addEventListener('click', ev => {
+  const el = ev.target.closest('button[data-act]');
+  if (!el || el.disabled || busy) return;
+  handleAction(el.dataset.act.split(':'));
+});
+
+stage.addEventListener('change', async ev => {
+  const el = ev.target, p = route();
+  if (!p) return;
+  if (el.dataset.billPayer && roomState) {
+    setBusy(true);
+    try {
+      const data = await apiFetch(`/api/bills/${encodeURIComponent(el.dataset.billPayer)}`, {
+        method: 'PATCH', body: {payerMemberId: Number(el.value)},
+      });
+      applyRoomState(data);
+      render();
+    } catch (err) { notify(err.message); }
+    finally { setBusy(false); }
   }
-  if (p.view==='edit') {
-    if (el.name==='checkTotal'&&!p.qr) p.target=el.value;
-    else if (el.dataset.line!=null) p.lines[+el.dataset.line][+el.dataset.part]=el.value;
-    updateMatch(p);
+  if (p.view === 'expense') {
+    if (el.name === 'payer') p.payerMemberId = Number(el.value);
+    if (el.name === 'notifyChat') p.notifyChat = el.checked;
   }
 });
-stage.addEventListener('submit',event=>{
-  event.preventDefault();
-  if (!busy&&route()?.view==='expense') submitExpense(route());
+
+stage.addEventListener('input', ev => {
+  const el = ev.target, p = route();
+  if (!p) return;
+  const errBox = stage.querySelector('.err');
+  if (errBox) errBox.textContent = '';
+
+  if (p.view === 'rooms') {
+    if (el.name === 'roomTitle') p.newTitle = el.value;
+    if (el.name === 'inviteCode') p.joinCode = el.value;
+  } else if (p.view === 'expense') {
+    if (el.name === 'amount') p.value = el.value;
+    if (el.name === 'title') p.title = el.value;
+    if (el.dataset.expExact != null) p.exacts[Number(el.dataset.expExact)] = el.value;
+    // Update summary text without wiping focused input
+    const summaryEl = stage.querySelector('#expSummary');
+    if (summaryEl) {
+      const total = parseRubles(p.value) || 0;
+      if (p.splitMode === 'exact') {
+        const entered = roomState.members.reduce((acc, m) => acc + (parseRubles(p.exacts[m.id], {allowZero: true}) || 0), 0);
+        const diff = total - entered;
+        summaryEl.textContent = !total ? 'Укажите общую сумму' : (diff === 0 ? 'Суммы совпадают ✓' : (diff > 0 ? `Осталось: ${money(diff)}` : `Перебор: ${money(-diff)}`));
+      } else if (total && p.selected.length) {
+        summaryEl.textContent = `${money(total)} на ${p.selected.length} чел.`;
+      }
+    }
+  } else if (p.view === 'edit') {
+    if (el.name === 'editTitle') p.title = el.value;
+    if (el.name === 'editAdj') p.adjStr = el.value;
+    if (el.dataset.editLine != null) p.lines[Number(el.dataset.editLine)][el.dataset.part] = el.value;
+    const totEl = stage.querySelector('#editTotalVal');
+    if (totEl) {
+      const s = p.lines.reduce((acc, l) => acc + (parseRubles(l.amount, {allowZero: true}) || 0), 0);
+      const a = parseRubles(p.adjStr, {allowZero: true, allowNegative: true}) || 0;
+      totEl.textContent = money(Math.max(0, s + a));
+    }
+  } else if (p.view === 'pair') {
+    if (el.name === 'settleAmount') p.amountStr = el.value;
+    if (el.name === 'settleNote') p.note = el.value;
+  } else if (p.view === 'remind') {
+    if (el.name === 'remindMsg') p.message = el.value;
+  } else if (p.view === 'inviteBill') {
+    if (el.name === 'invBillMsg') p.message = el.value;
+  } else if (p.view === 'members') {
+    if (el.name === 'guestName') p.guestName = el.value;
+    if (el.name === 'roomTitle') p.roomTitle = el.value;
+  } else if (p.view === 'sbp') {
+    if (el.name === 'phone') p.phone = el.value;
+    if (el.name === 'bank') p.bank = el.value;
+    if (el.name === 'note') p.note = el.value;
+  }
 });
-stage.addEventListener('click',event=>{
-  const el=event.target.closest('button[data-act]');
-  if (!el||el.isConnected===false||el.disabled||busy) return;
-  if (el.dataset.act==='retry') return start();
-  if (el.dataset.act==='groups') return listGroups();
-  if (el.dataset.act.startsWith('switch:')) return selectGroup(Number(el.dataset.act.slice(7)));
-  if (!state) return;
-  handle(...el.dataset.act.split(':'));
+
+stage.addEventListener('submit', async ev => {
+  ev.preventDefault();
+  if (busy) return;
+  const form = ev.target, p = route();
+
+  if (form.id === 'createRoomForm') {
+    const title = (p.newTitle || '').trim();
+    if (!title) return warn('Введите название комнаты.');
+    setBusy(true);
+    try {
+      const data = await apiFetch('/api/rooms', {method: 'POST', body: {title}});
+      applyRoomState(data);
+      tab('home');
+      notify('Комната создана');
+    } catch (err) { warn(err.message); }
+    finally { setBusy(false); }
+    return;
+  }
+  if (form.id === 'joinCodeForm') {
+    const raw = (p.joinCode || '').trim();
+    const code = raw.includes('join_') ? raw.split('join_').pop().split(/[&#?\s]/)[0] : raw;
+    if (!code) return warn('Вставьте код или ссылку приглашения.');
+    setBusy(true);
+    try {
+      const data = await apiFetch('/api/rooms/join', {method: 'POST', body: {inviteCode: code}});
+      applyRoomState(data);
+      tab('home');
+      notify('Вы присоединились к комнате');
+    } catch (err) { warn(err.message); }
+    finally { setBusy(false); }
+    return;
+  }
+  if (form.id === 'expenseForm') {
+    const total = parseRubles(p.value);
+    const title = (p.title || '').trim();
+    if (!total) return warn('Введите сумму больше нуля.');
+    if (!title) return warn('Укажите название расхода.');
+    let splits = [];
+    if (p.splitMode === 'equal') {
+      if (!p.selected.length) return warn('Выберите участников.');
+      splits = p.selected.map(id => ({memberId: id}));
+    } else if (p.splitMode === 'shares') {
+      if (!p.selected.length) return warn('Выберите участников.');
+      splits = p.selected.map(id => ({memberId: id, weight: p.weights[id] || 1}));
+    } else {
+      splits = roomState.members.map(m => ({memberId: m.id, exactAmount: parseRubles(p.exacts[m.id], {allowZero: true}) || 0}));
+      if (sum(splits.map(s => s.exactAmount)) !== total) return warn('Сумма долей должна совпадать с общей суммой.');
+    }
+    setBusy(true);
+    try {
+      let data;
+      if (p.editId) {
+        data = await apiFetch(`/api/bills/${encodeURIComponent(p.editId)}`, {
+          method: 'PATCH', body: {title, total, payerMemberId: p.payerMemberId, splitMode: p.splitMode, splits},
+        });
+      } else {
+        data = await apiFetch(`/api/rooms/${encodeURIComponent(roomState.room.id)}/expenses`, {
+          method: 'POST', body: {title, total, payerMemberId: p.payerMemberId, splitMode: p.splitMode, splits, commit: true, notifyChat: p.notifyChat},
+        });
+      }
+      const billId = data.bill?.id || p.editId;
+      if (billId && p.photoFile) {
+        data = await apiFetch(`/api/bills/${encodeURIComponent(billId)}/photo`, {
+          method: 'POST', rawBody: p.photoFile, contentType: p.photoFile.type,
+        });
+      } else if (billId && p.hadPhoto && p.removePhoto) {
+        data = await apiFetch(`/api/bills/${encodeURIComponent(billId)}/photo`, {method: 'DELETE'});
+      }
+      applyRoomState(data);
+      tab('home');
+      notify(p.editId ? 'Расход обновлён ✓' : 'Расход записан ✓');
+    } catch (err) { warn(err.message); }
+    finally { setBusy(false); }
+    return;
+  }
+  if (form.id === 'addGuestForm') {
+    const name = (p.guestName || '').trim();
+    if (!name) return warn('Введите имя гостя.');
+    setBusy(true);
+    try {
+      const data = await apiFetch(`/api/rooms/${encodeURIComponent(roomState.room.id)}/guests`, {method: 'POST', body: {name}});
+      applyRoomState(data);
+      p.guestName = '';
+      render();
+      notify('Гость добавлен');
+    } catch (err) { warn(err.message); }
+    finally { setBusy(false); }
+    return;
+  }
+  if (form.id === 'renameRoomForm') {
+    const title = (p.roomTitle || '').trim();
+    if (!title) return warn('Введите название.');
+    setBusy(true);
+    try {
+      const data = await apiFetch(`/api/rooms/${encodeURIComponent(roomState.room.id)}`, {method: 'PATCH', body: {title}});
+      applyRoomState(data);
+      render();
+      notify('Название обновлено');
+    } catch (err) { warn(err.message); }
+    finally { setBusy(false); }
+    return;
+  }
+  if (form.id === 'inviteBillForm') {
+    if (!p.selected.length) return warn('Выберите хотя бы одного участника.');
+    setBusy(true);
+    try {
+      const data = await apiFetch(`/api/bills/${encodeURIComponent(p.billId)}/notify-members`, {
+        method: 'POST', body: {memberIds: p.selected, message: (p.message || '').trim()},
+      });
+      p.result = data;
+      render();
+      if (data.sent.length) notify(`Отправлено: ${data.sent.length}`);
+      else if (data.failed.length) warn('Не удалось отправить');
+    } catch (err) { warn(err.message); }
+    finally { setBusy(false); }
+    return;
+  }
+  if (form.id === 'remindForm') {
+    if (!p.selected.length) return warn('Выберите хотя бы одного должника.');
+    setBusy(true);
+    try {
+      const data = await apiFetch(`/api/rooms/${encodeURIComponent(roomState.room.id)}/remind`, {
+        method: 'POST', body: {memberIds: p.selected, message: (p.message || '').trim()},
+      });
+      p.result = data;
+      render();
+      if (data.sent.length) notify(`Отправлено: ${data.sent.length}`);
+      else if (data.failed.length) warn('Не удалось отправить');
+    } catch (err) { warn(err.message); }
+    finally { setBusy(false); }
+    return;
+  }
+  if (form.id === 'sbpForm') {
+    setBusy(true);
+    try {
+      const data = await apiFetch('/api/profile/sbp', {method: 'POST', body: {phone: p.phone, bank: p.bank, note: p.note}});
+      meUser = data.user;
+      if (roomState) {
+        const refreshed = await apiFetch('/api/rooms/' + encodeURIComponent(roomState.room.id));
+        applyRoomState(refreshed);
+      }
+      back();
+      notify('Реквизиты СБП сохранены');
+    } catch (err) { warn(err.message); }
+    finally { setBusy(false); }
+  }
 });
-root.querySelectorAll('input[type="file"]').forEach(el=>{
-  el.addEventListener('change',()=>{
-    const file=el.files[0];
-    el.value='';
-    pickFile(file,el);
+
+root.querySelectorAll('input[type="file"]').forEach(input => {
+  input.addEventListener('change', () => {
+    const file = input.files[0];
+    input.value = '';
+    if (!file || !picker || picker.input !== input) return;
+    const ctx = picker;
+    picker = null;
+    if (!file.size || file.size > 10 * 1024 * 1024) return warn('Выберите фото до 10 МБ.');
+    if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) return warn('Поддерживаются JPEG, PNG и WebP.');
+    if (ctx.mode === 'expense' && route() === ctx.route) {
+      if (ctx.route.photoUrl) URL.revokeObjectURL(ctx.route.photoUrl);
+      ctx.route.photoFile = file;
+      ctx.route.photoUrl = URL.createObjectURL(file);
+      ctx.route.removePhoto = false;
+      return render();
+    }
+    go('upload', {file, url: URL.createObjectURL(file), pending: false});
   });
 });
-root.addEventListener('keydown',e=>{if(e.key==='Escape'&&!busy) back()});
-document.addEventListener('visibilitychange',()=>{if (!document.hidden) sync(true)});
-tg?.BackButton?.onClick(()=>{if(!busy) back()});
-tg?.onEvent?.('themeChanged',()=>{
-  appearance=tg.colorScheme;
-  applyTheme();
-  if (state&&stack.length===1) render();
+
+root.addEventListener('keydown', e => { if (e.key === 'Escape' && !busy) back(); });
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) disconnectStream();
+  else {
+    if (roomState) connectStream(roomState.room.id);
+    syncRoom(true);
+  }
 });
+tg?.BackButton?.onClick(() => { if (!busy) back(); });
+
 applyTheme();
 tg?.ready?.();
 tg?.expand?.();
-start();
-setInterval(sync,4000);
+boot();
+setInterval(syncRoom, 5000);
 })();

@@ -16,12 +16,36 @@ import numpy as np
 from PIL import Image, ImageOps
 
 from .columns import reread
+from .fns import FnsClient, extract_fiscal_from_text, extract_fiscal_qr, fiscal_code
 from .models import weights
 from .parser import parse
 from .qr import retry_codes
 from .types import Receipt
 
 TEXT_STRETCH = 1.35
+
+
+def enhance_illumination(bgr):
+    """Normalize shadows and warm bar lighting on thermal paper without blowing RAM."""
+    lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
+    l_chan, a_chan, b_chan = cv2.split(lab)
+    k = max(31, (min(bgr.shape[:2]) // 20) | 1)
+    bg = cv2.GaussianBlur(l_chan, (k, k), 0)
+    norm = cv2.divide(l_chan, np.maximum(bg, 1), scale=255)
+    clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8))
+    enhanced = clahe.apply(norm)
+    blur = cv2.GaussianBlur(enhanced, (0, 0), 1.0)
+    sharp = cv2.addWeighted(enhanced, 1.35, blur, -0.35, 0)
+    return cv2.cvtColor(cv2.merge((sharp, a_chan, b_chan)), cv2.COLOR_LAB2BGR)
+
+
+def _receipt_score(r: Receipt) -> tuple[int, int, int, int]:
+    """Higher tuple is better when choosing between Pass 1 and Pass 2."""
+    total = r.effective_total
+    matched = int(bool(r.items and total and total > 0 and (r.subtotal + r.discount) == total))
+    gap = -abs((r.subtotal + r.discount) - total) if total and r.items else -10**9
+    clean_items = sum(1 for i in r.items if i.amount > 0 and not i.issue and i.name != "Без названия")
+    return (matched, gap if total else 0, clean_items, len(r.items))
 
 
 def straighten_paper(image):
@@ -60,23 +84,6 @@ def straighten_paper(image):
     matrix = cv2.getPerspectiveTransform(np.float32([tl, tr, br, bl]), dest)
     return cv2.warpPerspective(image, matrix, (width + 16, height + 16),
                                flags=cv2.INTER_CUBIC, borderValue=(255,) * 3)
-
-
-def fiscal_code(text: str) -> tuple[int | None, str | None]:
-    """Accept only Russian fiscal purchase codes, never open links in QR."""
-    if len(text) > 512:
-        return None, None
-    fields = parse_qs(text)
-    if any(len(fields.get(key, [])) != 1 for key in ("fn", "i", "fp", "n", "s", "t")):
-        return None, None
-    fn, i, fp, n, s, t = (fields[k][0] for k in ("fn", "i", "fp", "n", "s", "t"))
-    if (n != "1" or not re.fullmatch(r"[0-9]{8}T[0-9]{4,6}", t)
-            or not re.fullmatch(r"[0-9]{16}", fn)
-            or not all(re.fullmatch(r"[0-9]{1,10}", v) for v in (i, fp))
-            or not re.fullmatch(r"[0-9]{1,8}(\.[0-9]{1,2})?", s)):
-        return None, None
-    rub, _, kop = s.partition(".")
-    return int(rub) * 100 + int(kop.ljust(2, "0")), sha256(f"{fn}/{i}/{fp}".encode()).hexdigest()
 
 
 def receipt_indices(boxes, texts, width):
@@ -131,7 +138,15 @@ def retry_crops(crop, numeric):
 
 
 class Scanner:
-    def __init__(self):
+    def __init__(self, *, lazy: bool = False, fns: FnsClient | None = None):
+        self.engine = None
+        self.fns = fns
+        if not lazy:
+            self._ensure_engine()
+
+    def _ensure_engine(self):
+        if self.engine is not None:
+            return self.engine
         import onnxruntime as rt
         from rapidocr import RapidOCR
 
@@ -159,6 +174,7 @@ class Scanner:
             "EngineConfig.onnxruntime.inter_op_num_threads": 1,
             "EngineConfig.onnxruntime.enable_cpu_mem_arena": False,
         })
+        return self.engine
 
     def _refine(self, image, boxes, texts, scores, rows):
         """Recheck ambiguous condensed type without replacing line totals."""
@@ -201,7 +217,8 @@ class Scanner:
                   and sum(x != y for x, y in zip(old, a)) == 1):
                 texts[i] = a
 
-    def _read(self, data: bytes):
+    @staticmethod
+    def _decode_image(data: bytes):
         if len(data) > 15_000_000:
             raise ValueError("Размер фото превышает 15 МБ")
         with Image.open(BytesIO(data), formats=["JPEG", "PNG", "WEBP"]) as img:
@@ -209,30 +226,24 @@ class Scanner:
                 raise ValueError("Неподходящий размер изображения")
             img = ImageOps.exif_transpose(img)
             img.thumbnail((2200, 2200))
-            bgr = cv2.cvtColor(np.array(img.convert("RGB")), cv2.COLOR_RGB2BGR)
-        qr, key = None, None
-        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-        codes = zxingcpp.read_barcodes(gray, formats=zxingcpp.BarcodeFormat.QRCode, return_errors=True)
-        valid = (code for code in codes if getattr(code, "valid", True))
-        for barcode in chain(valid, retry_codes(gray, codes)):
-            qr, key = fiscal_code(barcode.text)
-            if key:
-                # The corners of the fiscal code indicate how the paper is rotated.
-                angle = barcode.rotation
-                if abs(angle) >= 5:
-                    h, w = gray.shape
-                    m = cv2.getRotationMatrix2D((w / 2, h / 2), angle, 1)
-                    nw, nh = np.ceil(abs(m[:, :2]) @ [w, h]).astype(int)
-                    m[:, 2] += [(nw - w) / 2, (nh - h) / 2]
-                    bgr = cv2.warpAffine(bgr, m, (int(nw), int(nh)), borderValue=(255,)*3)
-                break
-        del img, gray, codes
-        bgr = straighten_paper(bgr)
-        # Compensate for condensed type on thermal paper before detection.
+            return cv2.cvtColor(np.array(img.convert("RGB")), cv2.COLOR_RGB2BGR)
+
+    @staticmethod
+    def _rotate_if_needed(bgr, angle: float):
+        if abs(angle) < 5:
+            return bgr
+        h, w = bgr.shape[:2]
+        m = cv2.getRotationMatrix2D((w / 2, h / 2), angle, 1)
+        nw, nh = np.ceil(abs(m[:, :2]) @ [w, h]).astype(int)
+        m[:, 2] += [(nw - w) / 2, (nh - h) / 2]
+        return cv2.warpAffine(bgr, m, (int(nw), int(nh)), borderValue=(255,) * 3)
+
+    def _ocr_pass(self, bgr, qr):
+        engine = self._ensure_engine()
         wide = cv2.resize(bgr, None, fx=TEXT_STRETCH, fy=1, interpolation=cv2.INTER_CUBIC)
-        result = self.engine(wide)
+        result = engine(wide)
         if not result.txts:
-            return [], qr, key, set()
+            return [], set(), []
         indices = receipt_indices(result.boxes, result.txts, wide.shape[1])
         boxes = [result.boxes[i] for i in indices]
         texts = [result.txts[i] for i in indices]
@@ -241,17 +252,39 @@ class Scanner:
         if scores:
             self._refine(wide, boxes, texts, scores, rows)
         lines = [" ".join(texts[i] for i in row) for row in rows]
+        # Compute normalized horizontal right-edge per row relative to receipt bounding box.
+        all_x = [p[0] for box in boxes for p in box]
+        min_x, max_x = (min(all_x), max(all_x)) if all_x else (0.0, 1.0)
+        span = max(1.0, max_x - min_x)
+        row_right_ratios = [
+            (max(p[0] for i in row for p in boxes[i]) - min_x) / span
+            for row in rows
+        ]
         uncertain = set()
         if scores:
-            # Use original pixels for small print, not an already interpolated crop.
             original = np.array(boxes, dtype=np.float32)
             original[:, :, 0] /= TEXT_STRETCH
             del wide, result
             try:
-                lines, uncertain = reread(bgr, original, texts, scores, rows, lines, self.engine.text_rec, qr)
+                lines, uncertain = reread(bgr, original, texts, scores, rows, lines, engine.text_rec, qr)
             except Exception as exc:
-                # Optional inference must not discard the first pass or log receipt data.
                 logging.warning("Column retry failed (%s)", type(exc).__name__)
+        return lines, uncertain, row_right_ratios
+
+    def _read(self, data: bytes):
+        bgr = self._decode_image(data)
+        qr, key = None, None
+        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+        codes = zxingcpp.read_barcodes(gray, formats=zxingcpp.BarcodeFormat.QRCode, return_errors=True)
+        valid = (code for code in codes if getattr(code, "valid", True))
+        for barcode in chain(valid, retry_codes(gray, codes)):
+            qr, key = fiscal_code(barcode.text)
+            if key:
+                bgr = self._rotate_if_needed(bgr, barcode.rotation)
+                break
+        del gray, codes
+        bgr = straighten_paper(bgr)
+        lines, uncertain, _ = self._ocr_pass(bgr, qr)
         return lines, qr, key, uncertain
 
     def read(self, data: bytes) -> tuple[list[str], int | None, str | None]:
@@ -268,3 +301,58 @@ class Scanner:
 
     def scan(self, data: bytes) -> Receipt:
         return self.analyze(data)[0]
+
+    def analyze_smart(self, data: bytes) -> tuple[Receipt, list[str]]:
+        """Two-tier scanner: FNS QR lookup first (0 ONNX RAM), then improved local OCR + 2nd pass."""
+        bgr = self._decode_image(data)
+        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+        qr_raw, qr_total, key, angle = extract_fiscal_qr(gray)
+        del gray
+
+        fns = getattr(self, "fns", None)
+        if qr_raw and fns and fns.enabled:
+            fns_receipt = fns.fetch(qr_raw, receipt_id=key)
+            if fns_receipt is not None:
+                return fns_receipt, []
+
+        bgr = self._rotate_if_needed(bgr, angle)
+        bgr = straighten_paper(bgr)
+
+        def build(lines, uncertain, ratios):
+            r = parse(lines, qr_total, key, row_right_ratios=ratios, reconcile=True)
+            if uncertain:
+                items = [replace(item, issue="Сверьте название")
+                         if not item.issue and item.name in uncertain else item for item in r.items]
+                r = replace(r, items=items)
+            return r
+
+        lines1, uncertain1, ratios1 = self._ocr_pass(bgr, qr_total)
+        best = build(lines1, uncertain1, ratios1)
+        best_lines = lines1
+
+        # Printed fiscal fallback: if QR image was unreadable, check printed ФН/ФД/ФП lines.
+        if not qr_raw and fns and fns.enabled:
+            printed_qr = extract_fiscal_from_text(lines1, best.effective_total)
+            if printed_qr:
+                _, pkey = fiscal_code(printed_qr)
+                fns_receipt = fns.fetch(printed_qr, receipt_id=pkey)
+                if fns_receipt is not None:
+                    return fns_receipt, lines1
+
+        # Adaptive Pass 2 on poor/shadowed photos only when Pass 1 didn't match cleanly.
+        needs_retry = not best.matches and (
+            not best.items
+            or len(best.items) < 2
+            or (best.effective_total and (best.subtotal + best.discount) != best.effective_total)
+        )
+        if needs_retry:
+            enhanced = enhance_illumination(bgr)
+            lines2, uncertain2, ratios2 = self._ocr_pass(enhanced, qr_total)
+            candidate = build(lines2, uncertain2, ratios2)
+            if _receipt_score(candidate) > _receipt_score(best):
+                best, best_lines = candidate, lines2
+
+        return best, best_lines
+
+    def scan_smart(self, data: bytes) -> Receipt:
+        return self.analyze_smart(data)[0]

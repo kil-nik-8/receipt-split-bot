@@ -2,7 +2,9 @@
 from collections import Counter
 from dataclasses import replace
 from decimal import Decimal, ROUND_HALF_UP
+from statistics import median
 import re
+from .fns import merge_modifiers
 from .types import Item, Receipt, money
 
 # Match a printed amount, but not a weight (0.350 kg), time or date.
@@ -105,10 +107,105 @@ def partial_charge(line: str, name: str, unit: int, qty: str) -> Item | None:
     return None
 
 
-def parse(lines: list[str], qr_total: int | None = None, receipt_id: str | None = None) -> Receipt:
-    lines = [" ".join(line.split()) for line in lines if line.strip()]
+_SUSPECT_ITEM = re.compile(
+    r"^(?:всего|итого?|подытог|сумм|скидк|бонус|балл|кэшбэк|кешбэк|округл|"
+    r"предоплат|аванс|доплат|комисс|сервис|сдача|оплат|налич|безнал|карт|стол\b|заказ\b|гост)",
+    re.I,
+)
+_DISCOUNT_LINE = re.compile(r"[-−]\s*(\d{1,7}[.,]\d{2})\s*(?:₽|р\.?|руб\.?)?\s*$", re.I)
+_PLACE_LINE = re.compile(r"(?:место\s+расч[её]т\w*|торг\.?\s*точка)\s*[:.]?\s*(.+)", re.I)
+
+
+def _guess_title(lines: list[str]) -> str | None:
+    for line in lines:
+        m = _PLACE_LINE.search(line)
+        if m:
+            candidate = " ".join(m.group(1).split()).strip(" .,:;")
+            if len(candidate) >= 2 and not re.fullmatch(r"[\d\s.,-]+", candidate):
+                return candidate[:80]
+    return None
+
+
+def _reconcile_excess(items: list[Item], target: int) -> tuple[list[Item], tuple[Item, ...]]:
+    """When subtotal > target, move 1-2 obviously extra lines to dropped if it hits target exactly."""
+    excess = sum(i.amount for i in items) - target
+    if excess <= 0 or len(items) < 2:
+        return items, ()
+
+    has_structured = sum(1 for i in items if i.quantity or i.unit_price) >= max(2, len(items) // 2)
+
+    def suspicion(idx: int, item: Item) -> int:
+        score = 0
+        if _SUSPECT_ITEM.search(item.name):
+            score += 10
+        if item.name == "Без названия" or item.issue:
+            score += 4
+        if len(LETTERS.findall(item.name)) <= 3:
+            score += 3
+        if item.amount == target:
+            score += 8
+        if has_structured and item.quantity is None and item.unit_price is None:
+            score += 2
+        if idx == 0 or idx == len(items) - 1:
+            score += 1
+        return score
+
+    # Single-item exact match with positive suspicion (or duplicate of total).
+    singles = [(suspicion(idx, item), idx) for idx, item in enumerate(items) if item.amount == excess]
+    singles = [(s, idx) for s, idx in singles if s >= 2]
+    if singles:
+        singles.sort(reverse=True)
+        drop_idx = singles[0][1]
+        return [it for i, it in enumerate(items) if i != drop_idx], (items[drop_idx],)
+
+    # Two-item exact match, only when both items are clearly suspect.
+    suspect_indices = [idx for idx, item in enumerate(items) if suspicion(idx, item) >= 3]
+    best_pair = None
+    for a_pos, i in enumerate(suspect_indices):
+        for j in suspect_indices[a_pos + 1:]:
+            if items[i].amount + items[j].amount == excess:
+                score = suspicion(i, items[i]) + suspicion(j, items[j])
+                if best_pair is None or score > best_pair[0]:
+                    best_pair = (score, i, j)
+    if best_pair is not None:
+        _, i, j = best_pair
+        return ([it for idx, it in enumerate(items) if idx not in (i, j)],
+                (items[i], items[j]))
+
+    return items, ()
+
+
+def parse(
+    lines: list[str],
+    qr_total: int | None = None,
+    receipt_id: str | None = None,
+    *,
+    row_right_ratios: list[float] | None = None,
+    reconcile: bool = False,
+) -> Receipt:
+    raw_pairs = [
+        (" ".join(line.split()), row_right_ratios[idx] if row_right_ratios and idx < len(row_right_ratios) else None)
+        for idx, line in enumerate(lines)
+        if line.strip()
+    ]
+    lines = [pair[0] for pair in raw_pairs]
+    ratios = [pair[1] for pair in raw_pairs]
     end, total = totals(lines)
-    items, skipped = [], []
+
+    # Determine the right-aligned price column if OCR bounding boxes were supplied.
+    price_col_min: float | None = None
+    if row_right_ratios:
+        money_rights = [
+            ratios[i] for i in range(end)
+            if ratios[i] is not None and money_tokens(lines[i]) and not META.match(lines[i])
+        ]
+        if len(money_rights) >= 4:
+            col_right = median(money_rights)
+            if col_right >= 0.72:
+                price_col_min = col_right - 0.24
+
+    items, skipped, dropped_items = [], [], []
+    detected_discount = 0
     pending = ""
     for i, line in enumerate(lines[:end]):
         # A separate charge belongs to the previous price × weight expression.
@@ -123,11 +220,22 @@ def parse(lines: list[str], qr_total: int | None = None, receipt_id: str | None 
             continue
         line = re.sub(r"^Н[ДAА]С\s*\d+%\s*", "", line, flags=re.I)
         line = re.split(r"\s+Н[ДAА]С\b", line, flags=re.I)[0].strip()
+        if reconcile and (dm := _DISCOUNT_LINE.search(line)):
+            val = kopecks(dm.group(1))
+            if val > 0:
+                detected_discount -= val
+                pending = ""
+                continue
         if META.match(line) or SERVICE.search(line):
             pending = ""
             continue
         amounts = money_tokens(line, whole=bool(re.search(r"(?:=\s*\d+$|₽|\sруб[. ]*$)", line, re.I)))
         if not amounts:
+            pending = line if len(LETTERS.findall(line)) >= 3 else ""
+            continue
+        if (price_col_min is not None and ratios[i] is not None
+                and ratios[i] < price_col_min and "=" not in line):
+            # Number sits far left of the receipt's right-aligned price column (header/table/info).
             pending = line if len(LETTERS.findall(line)) >= 3 else ""
             continue
         if len(amounts) > 1 and re.match(r"\s*(?:кг|шт|л)\.?\s*[*x×х]", line[amounts[0].end():], re.I):
@@ -144,6 +252,8 @@ def parse(lines: list[str], qr_total: int | None = None, receipt_id: str | None 
         before = line[:first.start()]
         name = MULTIPLIER.sub("", before).strip(" =:|")
         if re.search(r"[-−]\s*$", line[:last.start()]):
+            if reconcile:
+                detected_discount -= kopecks(last.group())
             continue
         if len(LETTERS.findall(name)) < 2 or name.casefold().rstrip(".") == "шт":
             name = pending
@@ -187,4 +297,31 @@ def parse(lines: list[str], qr_total: int | None = None, receipt_id: str | None 
                 continue
             item = replace(item, name=name[:100])
         items.append(item)
+
+    if reconcile:
+        items = merge_modifiers(items)
+        effective = qr_total or total
+        if effective and effective > 0:
+            # Only apply detected discount if it helps close the gap toward effective total.
+            subtotal = sum(x.amount for x in items)
+            if detected_discount < 0 and subtotal + detected_discount == effective:
+                pass
+            else:
+                items, dropped = _reconcile_excess(items, effective)
+                dropped_items.extend(dropped)
+                if detected_discount < 0 and sum(x.amount for x in items) <= effective:
+                    detected_discount = 0
+        title = _guess_title(lines)
+        return Receipt(
+            items=items,
+            total=total,
+            qr_total=qr_total,
+            receipt_id=receipt_id,
+            skipped=tuple(skipped),
+            title=title,
+            source="ocr",
+            dropped=tuple(dropped_items),
+            discount=detected_discount,
+        )
+
     return Receipt(items, total, qr_total, receipt_id, tuple(skipped))
