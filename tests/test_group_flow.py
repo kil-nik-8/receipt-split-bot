@@ -1,6 +1,7 @@
 """Exercise the Telegram dispatcher and wire format without contacting Telegram."""
 import asyncio
 import json
+from decimal import Decimal
 from itertools import count
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -13,6 +14,7 @@ from telegram.request import BaseRequest
 
 from macos import connect, service
 from receiptbot.bot import build_app
+from receiptbot.currency import Quote
 from receiptbot.ledger import Ledger
 from receiptbot.types import Item, Receipt
 
@@ -105,7 +107,7 @@ class GroupFlowTest(IsolatedAsyncioTestCase):
 
     def assert_people(self, api, *expected):
         buttons = api.last["reply_markup"]["inline_keyboard"]
-        persons = [b["text"] for row in buttons for b in row if b["callback_data"].startswith("person:")]
+        persons = [b["text"] for row in buttons for b in row if b.get("callback_data", "").startswith("person:")]
         self.assertCountEqual(persons, expected)
 
     def assert_mentions(self, api, *users, label=None):
@@ -153,7 +155,7 @@ class GroupFlowTest(IsolatedAsyncioTestCase):
             n = next(ids)
             buttons = api.last["reply_markup"]["inline_keyboard"]
             data, = [b["callback_data"] for row in buttons for b in row
-                     if b["callback_data"].split(":")[::2] == [action, str(arg)]]
+                     if b.get("callback_data", "").split(":")[::2] == [action, str(arg)]]
             cb = {"id": str(n), "from": user, "chat_instance": "77", "message": api.last, "data": data}
             await app.process_update(Update.de_json(dict(update_id=n, callback_query=cb), client))
 
@@ -201,7 +203,7 @@ class GroupFlowTest(IsolatedAsyncioTestCase):
         # Use the actual Telegram dispatcher and an ephemeral HTTP listener.
         with patch("receiptbot.mini.web.TCPSite", side_effect=lambda r, h, p: TCPSite(r, h, 0)):
             with patch.dict("os.environ", COLLECTOR_URL="https://example.org", COLLECTOR_CHAT=str(CHAT["id"])):
-                api, db, _, message, _ = await self.connected_group()
+                api, db, _, message, press = await self.connected_group()
         self.addAsyncCleanup(self.app.post_stop, self.app)
         self.assertIn("app", [c["command"] for c in api.menus[CHAT["id"]]])
         await message(sender=FRIEND, text="/app@split_test_bot")
@@ -219,10 +221,15 @@ class GroupFlowTest(IsolatedAsyncioTestCase):
         self.assertEqual(api.last["reply_markup"]["inline_keyboard"][0][0]["url"],
                          "https://t.me/split_test_bot?startapp=" + view)
         await message(text="/expense 150 Такси")
-        url = api.last["reply_markup"]["inline_keyboard"][0][0]["url"]
+        url, = [b["url"] for row in api.last["reply_markup"]["inline_keyboard"] for b in row
+                if b["text"].startswith("Другая валюта")]
         self.assertTrue(url.startswith("https://t.me/split_test_bot?startapp=receipt_" + mini.key(CHAT["id"]) + "_"))
         self.assertLessEqual(len(url.split("=")[-1]), 64)
         self.assertEqual(db.debts(CHAT["id"]), [])
+        mid = api.last["message_id"]
+        await press(OWNER, "currency", "RUB")
+        self.assertEqual(api.last["message_id"], mid)
+        self.assertEqual(api.last["reply_markup"]["inline_keyboard"][0][0]["url"], url)
         # A second chat can be connected while the same polling process is running.
         with patch.dict(CHAT, id=-81, title="Поездка"), patch.dict(BOT, has_main_web_app=True):
             await message(text="/connect")
@@ -307,10 +314,16 @@ class GroupFlowTest(IsolatedAsyncioTestCase):
         self.assertIn("1 200,50", draft["text"])
         self.assertIn("#деньги", draft["text"])
         self.assert_mentions(api, OWNER, label="Такси")
-        self.assert_people(api, "✓ Маша", "○ Лёша")
+        self.assertIn("в какой валюте", draft["text"])
+        self.assert_people(api)
         self.assertEqual(api.deleted, [prompt["message_id"]])
         await message(**answer, **topic)
         self.assertIs(api.last, draft)
+        await press(FRIEND, "currency", "RUB")
+        self.assertIs(api.last, draft)
+        await press(OWNER, "currency", "RUB")
+        self.assertEqual(api.last["message_id"], draft["message_id"])
+        self.assert_people(api, "✓ Маша", "○ Лёша")
         await press(FRIEND, "participate")
         await press(OWNER, "review")
         self.assertEqual(db.version(CHAT["id"]), 0)
@@ -326,6 +339,7 @@ class GroupFlowTest(IsolatedAsyncioTestCase):
         self.assertEqual(api.deleted, [command])
         await message(sender=FRIEND, text="1000 Мой расход", reply_to_message=prompt)
         answer = await message(text="1 200 Такси", reply_to_message=prompt)
+        await press(OWNER, "currency", "RUB")
         await press(FRIEND, "participate")
         await press(OWNER, "review")
         await press(FRIEND, "save")
@@ -447,6 +461,7 @@ class GroupFlowTest(IsolatedAsyncioTestCase):
         api, db, scanner, message, press = await self.connected_group()
         chat = CHAT["id"]
         await message(text="/expense 1200 Такси")
+        await press(OWNER, "currency", "RUB")
         self.assert_people(api, "✓ Маша")
         api.requests.clear()
         await message(sender=FRIEND, text="Уже выхожу")
@@ -504,11 +519,12 @@ class GroupFlowTest(IsolatedAsyncioTestCase):
         scanner.scan.assert_not_called()
 
     async def test_only_owner_can_correct_a_short_receipt_before_item_voting(self):
-        api, db, scanner, message, _ = await self.connected_group()
+        api, db, scanner, message, press = await self.connected_group()
         scanner.scan.return_value = Receipt([Item("Блюда", 1200000)], 1440000, 1440000,
                                             skipped=("Пирог", "Салат"))
         await message(caption="/check", photo=[dict(FILE, width=80, height=80)])
         await asyncio.wait_for(api.edited.wait(), 2)
+        await press(OWNER, "currency", "RUB")
         draft = api.last
         self.assertIn("меньше итога (QR) на 2 400,00 ₽", draft["text"])
         self.assertIn("Возможные пропуски — «Пирог», «Салат»", draft["text"])
@@ -542,6 +558,7 @@ class GroupFlowTest(IsolatedAsyncioTestCase):
         await asyncio.wait_for(api.edited.wait(), 2)
         self.assertEqual(api.deleted, [failed])
         draft = api.last["message_id"]
+        await press(OWNER, "currency", "RUB")
         await press(OWNER, "item")
         await press(OWNER, "review")
         await press(OWNER, "save")
@@ -568,6 +585,8 @@ class GroupFlowTest(IsolatedAsyncioTestCase):
         preview = len(api.replies) - 1
         scanner.scan.assert_called_once_with(b"photo")
         self.assert_mentions(api, OWNER)
+        self.assertIn("в какой валюте", api.last["text"])
+        await press(OWNER, "currency", "RUB")
         await press(OWNER, "item", 0)
         await press(FRIEND, "item", 0)
         self.assert_mentions(api, OWNER, FRIEND)
@@ -595,6 +614,7 @@ class GroupFlowTest(IsolatedAsyncioTestCase):
         self.assert_mentions(api, OWNER)
         self.assertIn("Такси до дома", api.last["text"])
         self.assertIn("1 200,50", api.last["text"])
+        await press(OWNER, "currency", "RUB")
         await press(FRIEND, "participate")
         self.assert_mentions(api, OWNER, FRIEND)
         self.assertIn("600,25", api.last["text"])
@@ -634,6 +654,69 @@ class GroupFlowTest(IsolatedAsyncioTestCase):
         self.assertEqual(api.deleted, [balance, paid])
         scanner.scan.assert_not_called()
 
+    async def test_foreign_expense_in_non_ruble_group_through_settlement(self):
+        api, db, _, message, press = await self.connected_group()
+        chat = CHAT["id"]
+        db.set_currency(chat, "JPY")
+        # Entering an amount in reply to the menu prompt determines the time,
+        # even if currency selection and confirmation happen much later.
+        await message(text="/expense")
+        at = 1_755_600_000
+        await message(text="19,99 Ужин", date=at, reply_to_message=api.last)
+        self.assertIn("Валюта долгов группы · JPY", api.last["text"])
+        self.assertEqual(api.last["reply_markup"]["inline_keyboard"][0][0]["text"], "JPY")
+        quote = Quote("EUR", "JPY", Decimal("150.01"), at, at - 90, "ExchangeRate.fun")
+        with patch("receiptbot.fx.get_quote", return_value=quote) as lookup:
+            await press(FRIEND, "currency", "EUR")
+            lookup.assert_not_awaited()
+            await press(OWNER, "currency", "EUR")
+            self.assertIn("19,99 EUR → 2 999 JPY", api.last["text"])
+            self.assertIn("ExchangeRate.fun", api.last["text"])
+            self.assertNotIn("₽", api.last["text"])
+            await press(FRIEND, "participate")
+            await press(OWNER, "review")
+            self.assertIn("Лёша → Маша · 1 499 JPY", api.last["text"])
+            self.assertFalse(db.debts(chat))
+            await press(OWNER, "save")
+            self.assertIn("19,99 EUR → 2 999 JPY", api.last["text"])
+            self.assertEqual(db.debts(chat), [(FRIEND["id"], OWNER["id"], 1499)])
+            event, = db.recent_events(chat)
+            self.assertEqual(event["amount"], 2999)
+            self.assertEqual(event["originalTotal"], 1999)
+            for key, value in quote.as_dict().items():
+                self.assertEqual(event[key], value)
+            await message(text="/balance")
+            self.assertIn("1 499 JPY", api.last["text"])
+            db.reminders(chat, True)
+            await self.app.bot_data["receipt_bot"].remind(Mock(bot=self.app.bot))
+            self.assertIn("1 499 JPY", api.last["text"])
+            await message(text="/paid")
+            self.assertIn("1 499 JPY", api.last["reply_markup"]["inline_keyboard"][0][0]["text"])
+            await press(OWNER, "paid", FRIEND["id"])
+            self.assertEqual(db.debts(chat), [])
+            self.assertEqual(db.recent_events(chat)[0]["groupCurrency"], "JPY")
+            lookup.assert_awaited_once_with("EUR", "JPY", at)
+
+    async def test_conversion_keeps_ocr_item_votes_in_original_units(self):
+        api, db, scanner, message, press = await self.connected_group()
+        scanner.scan.return_value = Receipt([Item("Чай", 100), Item("Кофе", 200)], 300)
+        at = 1_755_600_000
+        await message(caption="/check", photo=[dict(FILE, width=80, height=80)], date=at)
+        await asyncio.wait_for(api.edited.wait(), 2)
+        quote = Quote("USD", "RUB", Decimal(90), at, at - 60, "ExchangeRate.fun")
+        with patch("receiptbot.fx.get_quote", return_value=quote) as lookup:
+            await press(OWNER, "currency", "USD")
+            self.assertIn("3,00 USD → 270,00 ₽", api.last["text"])
+            self.assertIn("Чай · 1,00 USD", api.last["text"])
+            await press(FRIEND, "item", 0)
+            self.assertIn("Лёша 90,00 ₽", api.last["text"])
+            self.assertIn("Осталось распределить 2,00 USD", api.last["text"])
+            await press(OWNER, "item", 1)
+            await press(OWNER, "review")
+            await press(OWNER, "save")
+            self.assertEqual(db.debts(CHAT["id"]), [(FRIEND["id"], OWNER["id"], 9000)])
+            lookup.assert_awaited_once_with("USD", "RUB", at)
+
     async def test_only_selected_people_are_mentioned_outside_expense_title(self):
         api, db, _, message, press = await self.connected_group()
         friend = dict(FRIEND, first_name="Лёша🦊")
@@ -642,6 +725,7 @@ class GroupFlowTest(IsolatedAsyncioTestCase):
         title = '🚕 Маша & <b>Лёша🦊</b> <a href="tg://user?id=30">Ира</a>'
         await message(text=f"/expense 1200 {title}")
         self.assert_mentions(api, OWNER, label=title)
+        await press(OWNER, "currency", "RUB")
         self.assert_people(api, "✓ Маша", "○ Лёша🦊", "○ Ира")
         await press(OWNER, "person", 30)
         await press(OWNER, "person", 30)

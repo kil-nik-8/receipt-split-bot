@@ -1,5 +1,7 @@
-"""Prices are signed integer kopecks, never floats."""
+"""Prices are signed integer minor units, never floats."""
 from dataclasses import dataclass, field
+
+from .currency import CURRENCIES, require_currency
 
 
 @dataclass(frozen=True)
@@ -10,12 +12,12 @@ class Item:
     unit_price: int | None = None
     issue: str | None = field(default=None, compare=False)
 
-    def display_price(self) -> str:
+    def display_price(self, currency: str = "RUB") -> str:
         if self.amount == 0:
             return f"{self.quantity} шт. · Бесплатно" if self.quantity else "Бесплатно"
         if self.quantity and self.quantity > 1 and self.unit_price is not None:
-            return f"{self.quantity} × {money(self.unit_price)} = {money(self.amount)}"
-        return money(self.amount)
+            return f"{self.quantity} × {money(self.unit_price, currency)} = {money(self.amount, currency)}"
+        return money(self.amount, currency)
 
 
 @dataclass(frozen=True)
@@ -40,7 +42,10 @@ class Receipt:
                     and self.subtotal == self.effective_total)
 
 
-def money(amount: int) -> str:
-    rubles, kopecks = divmod(abs(amount), 100)
-    whole = f"{rubles:,}".replace(",", " ")
-    return f"{'-' if amount < 0 else ''}{whole},{kopecks:02d} ₽"
+def money(amount: int, currency: str = "RUB") -> str:
+    digits = CURRENCIES[require_currency(currency)]
+    units, minor = divmod(abs(amount), 10 ** digits)
+    whole = f"{units:,}".replace(",", " ")
+    fraction = f",{minor:0{digits}d}" if digits else ""
+    suffix = "₽" if currency == "RUB" else currency
+    return f"{'-' if amount < 0 else ''}{whole}{fraction} {suffix}"

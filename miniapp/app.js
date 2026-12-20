@@ -25,22 +25,31 @@ const paidBy = id => id === state.me ? 'Платили вы' : 'Плательщ
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({
   '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'
 })[c]);
-const money = v => (v/100).toLocaleString('ru-RU', {
-  minimumFractionDigits:v%100 ? 2 : 0, maximumFractionDigits:2
-}) + ' ₽';
-const fieldAmount = n => n == null ? '' : (n/100).toFixed(n%100 ? 2 : 0).replace('.',',');
+const groupCurrency = () => state.groupCurrency || 'RUB';
+const precision = code => state.currencies?.[code] ?? 2;
+const unit = code => code==='RUB'?'₽':code;
+function numeric(n,code,grouped=false) {
+  if (n==null) return '';
+  const places=precision(code), base=10**places, value=Math.abs(n);
+  const fraction=value%base, whole=(value-fraction)/base;
+  return (n<0?'-':'')+(grouped?whole.toLocaleString('ru-RU'):String(whole))+
+    (fraction?','+String(fraction).padStart(places,'0'):'');
+}
+const money = (n,code=groupCurrency(),pending=false) => numeric(n,code,true)+(pending?'':' '+unit(code));
 const sum = rows => rows.reduce((v,r) => v + r.amount, 0);
 const sorted = users => [...new Set(users)].sort((a,b) => a-b);
 const toggle = (list,id) => list.includes(id) ? list.filter(i => i !== id) : [...list,id];
 const ownFirst = () => [state.me,...ids.filter(i => i !== state.me)];
-const hasDebt = b => Object.entries(b.shares).some(([id,n]) => Number(id) !== b.owner && n > 0);
-function parse(value) {
-  const match = /^(\d{1,8}|\d{1,3}(?: \d{3}){1,2})(?:[,.](\d{1,2}))?(?: ?₽)?$/.exec(
+const convertedShares = b => b.convertedShares ?? b.shares;
+const hasDebt = b => Object.entries(convertedShares(b)).some(([id,n]) => Number(id) !== b.owner && n > 0);
+function parse(value,code) {
+  const match = /^(\d{1,8}|\d{1,3}(?: \d{3}){1,2})(?:[,.](\d{1,3}))?( ?₽)?$/.exec(
     value.trim().replace(/[\u00a0\u202f]/g,' '));
-  if (!match) return null;
-  const rubles = match[1].replace(/ /g,'');
-  if (rubles.length > 8) return null;
-  return Number(rubles) * 100 + Number((match[2] || '').padEnd(2,'0'));
+  if (!match||(match[3]&&code!=='RUB')) return null;
+  const whole=match[1].replace(/ /g,''), places=precision(code);
+  const fraction=(match[2]||'').replace(/0+$/,'');
+  if (whole.length>8||fraction.length>places) return null;
+  return Number(whole+fraction.padEnd(places,'0'));
 }
 // Only the input preview needs this split. Saved shares always come from the bot.
 function split(n,people) {
@@ -93,7 +102,7 @@ const disc = (id,color='',size=22) => `<span class="disc ${color}">${icon(id,siz
 const chevron = `<span class="arrow">${icon('ChevronRight',16)}</span>`;
 const button = (cmd,content,cls='',attrs='') => `<button type="button" class="${cls}" data-act="${esc(cmd)}" ${attrs}>${content}</button>`;
 const circle = (cmd,id,text) => button(cmd,icon(id),'iconbtn',`aria-label="${esc(text)}"`);
-const amount = n => `<span class="money amount">${n==null?'—':money(n)}</span>`;
+const amount = (n,code,pending) => `<span class="money amount">${n==null?'—':money(n,code,pending)}</span>`;
 const nameLine = (title,sub='') => `<span class="vbox grow"><span class="rowname">${esc(title)}</span>${sub?`<small>${esc(sub)}</small>`:''}</span>`;
 function row(leading,title,sub,tail,act='',attrs='') {
   const content = leading + `<span class="rowbody">${nameLine(title,sub)}${tail}</span>`;
@@ -155,6 +164,9 @@ function hero(clickable=true) {
 
 // Open and settled operations use separate identifiers.
 function receiptProgress(b) {
+  if (b.pendingCurrency) {
+    return {bar:'',text:owner(b)?'Выберите валюту':'Плательщик выбирает валюту'};
+  }
   const paid=b.items.filter(i=>i.amount>0);
   const missing=paid.filter(i=>!i.people.length);
   const filled=paid.length-missing.length;
@@ -169,7 +181,7 @@ function receiptDisc(b) {
 }
 function ticket(b) {
   const {bar,text}=receiptProgress(b);
-  return button('bill:'+b.id,`<span class="line">${receiptDisc(b)}${nameLine(b.title,paidBy(b.owner))}${amount(b.total)}</span>
+  return button('bill:'+b.id,`<span class="line">${receiptDisc(b)}${nameLine(b.title,paidBy(b.owner))}${amount(b.total,b.currency,b.pendingCurrency&&!b.requestedCurrency)}</span>
     ${bar}<span class="between"><span class="sm">${text}</span><span class="ticketAct">Открыть${icon('ArrowRight',16)}</span></span>`,'sheet ticket');
 }
 function movement(e) {
@@ -177,8 +189,10 @@ function movement(e) {
   return me(e.payer)+' → '+me(receiver);
 }
 function eventRow(e) {
+  const original=e.currency&&e.currency!==e.groupCurrency?' · '+money(e.originalTotal,e.currency):'';
   return row(e.payment?disc('ArrowRightLeft','leaf'):disc('Wallet','lilac'), e.payment?'Возврат долга':e.title,
-    (e.payment?movement(e):paidBy(e.payer))+' · '+date(e.date), amount(e.amount)+chevron, 'detail:'+e.id);
+    (e.payment?movement(e):paidBy(e.payer))+' · '+date(e.occurredAt||e.date)+original,
+    amount(e.amount,e.groupCurrency)+chevron, 'detail:'+e.id);
 }
 function home() {
   const drafts=state.drafts, events=state.history.slice(0,4);
@@ -198,7 +212,7 @@ function bills() {
     goButton('expense','Расход без чека','Plus','');
 }
 function members() {
-  return heading(state.groupLabel)+section(ownFirst().map(id=>row(avatar(id),label(id),'','')).join(''))+
+  return groupSetting()+heading(state.groupLabel)+section(ownFirst().map(id=>row(avatar(id),label(id),'','')).join(''))+
     info('Если кого-то не хватает, попросите его отправить /join в этой группе и нажмите «Обновить список».')+
     goButton('refresh','Обновить список','RotateCcw');
 }
@@ -222,18 +236,19 @@ function history(p) {
   return segments('filter',['Все','Расходы','Возвраты'],filter)+section(events.map(eventRow).join('')||empty('Событий пока нет'))+
     (state.history.length===100?note('Показаны последние 100 операций группы.'):'');
 }
-function sharesRows(ownerId,shares) {
+function sharesRows(ownerId,shares,code) {
   return section([ownerId,...Object.keys(shares).map(Number).filter(x=>x!==ownerId)].map(id=>
-    row(avatar(id),label(id),id===ownerId?'Доля плательщика':me(id)+' → '+me(ownerId),amount(shares[id]||0))).join(''),'compact');
+    row(avatar(id),label(id),id===ownerId?'Доля плательщика':me(id)+' → '+me(ownerId),amount(shares[id]||0,code))).join(''),'compact');
 }
 function detail(p) {
   const event=state.history.find(e=>e.id===p.id);
   if (!event) return info('Запись недоступна.');
-  if (event.payment) return paymentHeader({from:event.payer,to:Number(Object.keys(event.shares)[0]),amount:event.amount})+
+  if (event.payment) return paymentHeader({from:event.payer,to:Number(Object.keys(event.shares)[0]),amount:event.amount},event.groupCurrency)+
     note('Возврат подтверждён · '+date(event.date));
   return section(`${disc('Wallet','lilac')}<h2 class="wrap">${esc(event.title)}</h2>
-    <strong class="big money">${money(event.amount)}</strong><small>${esc(paidBy(event.payer))} · ${date(event.date)}</small>`,'minihero')+
-    heading('По участникам')+sharesRows(event.payer,event.shares);
+    <strong class="big money">${money(event.amount,event.groupCurrency)}</strong><small>${esc(paidBy(event.payer))} · ${stamp(event.occurredAt||event.date)}</small>`+
+    rateInfo(event,event.originalTotal),'minihero')+
+    heading('По участникам')+sharesRows(event.payer,event.shares,event.groupCurrency);
 }
 function balances(p) {
   const mine=(incoming,title)=>{
@@ -251,11 +266,12 @@ function balances(p) {
     if (rows) rows=section(rows);
   }
   return hero(false)+`<div class="section">${segments('filter',['Мои долги','Вся группа'],p.filter||0)}</div>`+
-    (rows||section(empty(p.filter?'В группе нет долгов':'У вас нет долгов')))+goButton('expense','Добавить расход','Plus');
+    (rows||section(empty(p.filter?'В группе нет долгов':'У вас нет долгов')))+goButton('expense','Добавить расход','Plus')+
+    groupSetting();
 }
-function paymentHeader(d) {
+function paymentHeader(d,code) {
   return section(`<div class="line center">${avatar(d.from)} ${icon('ArrowRight',24)} ${avatar(d.to)}</div>
-    <h2 class="wrap">${esc(me(d.from))} → ${esc(me(d.to))}</h2><strong class="big money">${money(d.amount)}</strong>`,'minihero');
+    <h2 class="wrap">${esc(me(d.from))} → ${esc(me(d.to))}</h2><strong class="big money">${money(d.amount,code)}</strong>`,'minihero');
 }
 function pair(p) {
   const {d}=p;
@@ -269,6 +285,141 @@ function pay(p) {
     goButton('settle','Да, деньги получены','Check')+goButton('back','Отмена','','');
 }
 
+// Display operation amounts in the selected currency. Debts and confirmed
+// shares use the group's currency at the time of the operation.
+const stamp = seconds => new Date(seconds*1000).toLocaleString('ru-RU',{
+  day:'numeric',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit'
+});
+function localTime(seconds) {
+  const d=new Date(seconds*1000);
+  return new Date(d.getTime()-d.getTimezoneOffset()*60000).toISOString().slice(0,16);
+}
+function rateInfo(q,original) {
+  if (!q.rate||q.currency===q.groupCurrency) return '';
+  const rate=Number(q.rate).toLocaleString('ru-RU',{maximumSignificantDigits:9});
+  return `<div class="vbox fx-info">
+    ${original!=null?`<b>Сумма покупки · ${money(original,q.currency)}</b>`:''}
+    <small>1 ${esc(q.currency)} ≈ ${rate} ${esc(unit(q.groupCurrency))}</small>
+    <small>${esc(q.source)} · ${stamp(q.rateAt)}</small>
+  </div>`;
+}
+function groupSetting() {
+  const editable=state.canSetCurrency&&!state.debts.length&&!state.drafts.length;
+  const sub=!state.canSetCurrency?'Меняет администратор группы':
+    !editable?'Сначала закройте долги и черновики':'Для новых расходов и возвратов';
+  return section(row(disc('ArrowRightLeft'),'Валюта расчётов',sub,
+    `<b>${esc(groupCurrency())}</b>`+(editable?chevron:''),editable?'groupCurrency':''),'section');
+}
+const currencyNames=Intl.DisplayNames?new Intl.DisplayNames('ru',{type:'currency'}):null;
+function currencyRows(p) {
+  const q=(p.search||'').trim().toLowerCase().replaceAll('ё','е');
+  const codes=state.currencies||{RUB:2};
+  const list=new Set([groupCurrency(),'RUB','USD','EUR','GEL','TRY','AED',...Object.keys(codes).sort()]);
+  const rows=[];
+  for (const code of list) {
+    if (!(code in codes)) continue;
+    const text=currencyNames?.of(code)||code;
+    if (!(code+' '+text).toLowerCase().replaceAll('ё','е').includes(q)) continue;
+    rows.push(row(`<b class="fx-code">${esc(code)}</b>`,text,code===groupCurrency()?'Валюта расчётов':'',
+      p.currency===code?check(true):'','chooseCurrency:'+code,pressed(p.currency===code)));
+  }
+  return rows.join('')||empty('Валюта не найдена');
+}
+function currencies(p) {
+  const title=p.group?'Валюта расчётов':'Валюта операции';
+  return `<div class="fx-search"><input type="search" name="currencySearch" aria-label="${title}"
+    value="${esc(p.search)}" placeholder="Поиск по названию или коду" autocomplete="off"></div>
+    <div id="fx-results" class="sheet compact">${currencyRows(p)}</div>`;
+}
+function currencyFields(p,entry='') {
+  const current=p.occurredAt?stamp(p.occurredAt):'Сейчас';
+  const dateField=p.editTime?
+    `<label>Дата и время по часам устройства<input type="datetime-local" name="paidAt"
+      value="${esc(p.local)}" max="${localTime(Date.now()/1000)}"></label>`+
+      button('resetTime','Вернуть '+(p.originalTime?'исходное время':'текущее время'),'link'):
+    button('customTime',`<span>Дата и время</span><span>${current}</span>${icon('PencilLine',15)}`,'fx-time');
+  return `<div class="line fx-entry">${entry||'<span class="grow">Валюта операции</span>'}
+    ${button('choose',esc(p.currency)+icon('ChevronRight',16),'fx-button','aria-label="Валюта операции · '+esc(p.currency)+'"')}
+    </div>${dateField}<div id="fx-preview" aria-live="polite"></div>`;
+}
+function exchange(p) {
+  const b=bill(p.id);
+  if (!b) return info('Черновик закрыт.');
+  const source=b.pendingCurrency?'Выберите валюту покупки':'Валюта покупки';
+  const field=`<span class="grow"><small>${source}</small><b class="big money">${b.total?money(b.total,b.currency,true):'Нет итога'}</b></span>`;
+  return section(`<h2 class="wrap">${esc(b.title)}</h2>${currencyFields(p,field)}`,'inset fx-draft')+
+    note('Валюта расчётов группы · '+groupCurrency())+errorBox+
+    goButton('applyCurrency',b.pendingCurrency?'Перейти к разделению':'Сохранить','Check')+
+    (b.photo?goButton('photo','Показать оригинал','Image',''):'')+
+    goButton('back',b.pendingCurrency?'К черновику':'Отмена','','');
+}
+function exchangeData(b) {
+  const currency=b.pendingCurrency?(b.requestedCurrency||groupCurrency()):b.currency;
+  return {id:b.id,revision:b.revision,currency,occurredAt:b.occurredAt,originalTime:b.occurredAt,
+    value:numeric(b.total,b.currency)};
+}
+function fxData(p) {
+  return {currency:p.currency,occurredAt:p.occurredAt??p.quote?.occurredAt,groupCurrency:groupCurrency()};
+}
+function fxError(p) {
+  if (p.editTime&&(!p.occurredAt||p.occurredAt>Date.now()/1000)) return 'Укажите дату и время покупки в прошлом.';
+  if (p.view==='exchange'&&p.value&&parse(p.value,p.currency)==null) return 'Проверьте сумму. '+fractionHint(p.currency);
+  return '';
+}
+function fractionHint(code) {
+  const places=precision(code);
+  return places?'Для '+code+' допустимо до '+places+' знаков после запятой.':'Для '+code+' нужна целая сумма.';
+}
+let quoteTimer,quoteRequest;
+function stopQuote() {
+  clearTimeout(quoteTimer);
+  quoteRequest?.abort();
+  quoteRequest=null;
+}
+function updateQuote(p) {
+  stopQuote();
+  const node=stage.querySelector('#fx-preview');
+  if (!node) return;
+  const total=p.view==='edit'?subtotal(p):parse(p.value,p.currency);
+  const key=[p.currency,groupCurrency(),p.occurredAt,total].join('/');
+  const error=fxError(p);
+  if (p.quoteKey!==key||error) {
+    p.quoteKey=key;
+    p.quote=null;
+  }
+  if (p.view==='expense') previewShares(p);
+  if (error||p.currency===groupCurrency()||(!total&&p.view!=='exchange')) {
+    node.textContent=error;
+    return;
+  }
+  const show=q=>{
+    const text=q.convertedTotal!=null?'К разделению · '+money(q.convertedTotal):'Курс покупки';
+    node.innerHTML=`<strong>${esc(text)}</strong>`+rateInfo(q);
+    if (p.view==='expense') previewShares(p);
+  };
+  if (p.quote) return show(p.quote);
+  node.textContent='Уточняю курс…';
+  // Keep the response pinned to this form, currency, group and amount.
+  const active=quoteRequest=new AbortController();
+  quoteTimer=setTimeout(async()=>{
+    if (active.signal.aborted) return;
+    try {
+      const q=await request('/api',{action:'quote',currency:p.currency,occurredAt:p.occurredAt,
+        total:total||undefined,id:p.id},active);
+      if (active.signal.aborted||route()!==p) return;
+      if (q.currency!==p.currency||q.groupCurrency!==groupCurrency()||!q.rate||
+          (total&&!Number.isSafeInteger(q.convertedTotal))) throw new ServiceError(409,'Обновите данные группы.');
+      p.quote=q;
+      show(q);
+    } catch (err) {
+      if (active.signal.aborted||route()!==p) return;
+      if (unauth(err)) return launchScreen(problemText(err),'groups');
+      node.textContent=problemText(err)+(err.code===400&&p.view!=='exchange'?
+        ' Если курс недоступен, расход останется черновиком.':'');
+    }
+  },320);
+}
+
 function participantList(p) {
   return heading(p.view==='dish'?'Кто делит':'Делим поровну',p.people.length===ids.length?'Снять все':'Выбрать всех','allPeople')+
     section(ownFirst().map(id=>row(avatar(id),label(id),'',
@@ -276,8 +427,10 @@ function participantList(p) {
       pressed(p.people.includes(id)))).join(''),'compact')+missingFriends();
 }
 function expense(p) {
+  const field=`<label class="grow">Сумма<input class="suminput" name="amount" maxlength="16" inputmode="decimal"
+    value="${esc(p.value)}" placeholder="0" required></label>`;
   return `<form id="expense" autocomplete="off" novalidate>${section(`
-    <label>Сумма, ₽<input class="suminput" name="amount" maxlength="16" inputmode="decimal" value="${esc(p.value)}" placeholder="0,00" required></label>
+    ${currencyFields(p,field)}
     <label>Назначение<input name="title" value="${esc(p.title)}" maxlength="80" placeholder="Например, такси до дома" required></label>
     <div class="sep"></div>${row(avatar(state.me),'Плательщик',label(state.me),'')}`,'inset')}
     ${participantList(p)}<div class="sm section" aria-live="polite" id="split"></div>${errorBox}
@@ -286,30 +439,34 @@ function expense(p) {
   </form>`;
 }
 function previewShares(p) {
-  const n=p.view==='dish' ? p.value : parse(p.value);
+  const waiting=p.view==='expense'&&p.currency!==groupCurrency()&&!p.quote;
+  const code=p.view==='dish'?p.currency:groupCurrency();
+  const n=p.view==='dish'?p.value:waiting?null:p.quote?.convertedTotal??parse(p.value,code);
   const parts=split(n,p.people);
   stage.querySelectorAll('[data-share]').forEach(el=>{
-    el.textContent = el.dataset.share in parts?money(parts[el.dataset.share]):'';
+    el.textContent = el.dataset.share in parts?money(parts[el.dataset.share],code):'';
   });
   const result=stage.querySelector('#split');
-  if (result) result.textContent=!n?'Укажите сумму в рублях':!p.people.some(id=>id!==state.me)?'Выберите хотя бы одного друга.':
-    'Ваша доля '+money(parts[state.me]||0)+' · Вам вернут '+money(n-(parts[state.me]||0));
+  if (result) result.textContent=waiting?'Доли в '+code+' появятся после получения курса.':
+    !n?'Укажите сумму в '+code:!p.people.some(id=>id!==state.me)?'Выберите хотя бы одного друга.':
+    'Ваша доля '+money(parts[state.me]||0,code)+' · Вам вернут '+money(n-(parts[state.me]||0),code);
 }
 function chooseDish(p) {
-  return section(`<div class="between">${nameLine(p.title,'Делим поровну')}${amount(p.value)}</div>`,'inset')+
-    participantList(p)+note('Снимите все отметки, чтобы оставить позицию свободной. При делении общих блюд итоговые доли могут отличаться на копейку.')+
+  return section(`<div class="between">${nameLine(p.title,'Делим поровну')}${amount(p.value,p.currency)}</div>`,'inset')+
+    participantList(p)+note('Снимите все отметки, чтобы оставить позицию свободной. Точные доли после округления будут видны в расчёте.')+
     goButton('saveDish','Сохранить выбор','Check');
 }
 function review(b) {
-  const after=balance(b.shares), changes=hasDebt(b);
+  const shares=convertedShares(b),after=balance(shares),changes=hasDebt(b);
   const preview=changes?heading('Баланс после расчёта')+section(
     `<div class="between"><span>Мне должны</span><b class="money pos">${money(after.incoming)}</b></div>
      <div class="between"><span>Я должен</span><b class="money">${money(after.outgoing)}</b></div>
      <small>С учётом прошлых расходов и возвратов</small>`,'summary')
     :info('Вся сумма у плательщика. Чек закроется без записи в историю, баланс останется прежним.');
   return section(`${receiptDisc(b)}<h2 class="wrap">${esc(b.title)}</h2>
-    <strong class="big money">${money(b.total)}</strong><small>${esc(paidBy(b.owner))}</small>`,'minihero')+
-    heading('По участникам')+sharesRows(b.owner,b.shares)+(owner(b)?preview+
+    <strong class="big money">${money(b.convertedTotal??b.total)}</strong><small>${esc(paidBy(b.owner))}</small>`+
+    rateInfo(b,b.total),'minihero')+
+    heading('По участникам')+sharesRows(b.owner,shares)+(owner(b)?preview+
     goButton('save',changes?'Подтвердить расчёт':'Закрыть без долгов','Check')+
     goButton('reopen','Вернуться к выбору','ArrowLeft',''):info('Плательщик проверяет суммы. Голосование приостановлено.'));
 }
@@ -320,11 +477,11 @@ function portionRows(b,person,byDish=false) {
     const on=item.people.includes(person);
     const others=item.people.map(me).join(', ');
     const title=item.title||'Без названия';
-    if (item.amount<=0) return row('',title,'',item.amount===0?'<small>Бесплатно</small>':amount(item.amount));
+    if (item.amount<=0) return row('',title,'',item.amount===0?'<small>Бесплатно</small>':amount(item.amount,b.currency));
     const participants=others||(byDish?'Выбрать участников':'Не выбрано');
     const text=item.issue ? participants+' · '+item.issue : participants;
-    if (byDish) return row(`<span class="disc">${k+1}</span>`,title,text,amount(item.amount)+chevron,'dish:'+k);
-    const tail=`<span class="vbox right">${amount(item.amount)}
+    if (byDish) return row(`<span class="disc">${k+1}</span>`,title,text,amount(item.amount,b.currency)+chevron,'dish:'+k);
+    const tail=`<span class="vbox right">${amount(item.amount,b.currency)}
       ${item.people.length>1?`<small>на ${item.people.length} чел.</small>`:''}</span>`;
     return row(check(on),title,text,tail,'claim:'+k,pressed(on));
   }).join(''),'compact');
@@ -342,15 +499,15 @@ function byItem(b,p) {
   if (!byDish) {
     controls+=`<div class="floating">${select}<div class="between share-title">
       <h3 class="wrap">${person===state.me?'Мои позиции':esc(name(person))}</h3>
-      <b class="blue money">${money(b.shares[person]||0)}</b></div></div>`;
+      <b class="blue money">${money(convertedShares(b)[person]||0)}</b></div></div>`;
   }
   return controls+portionRows(b,person,byDish)+note('Общее блюдо делится поровну между всеми, кто его выбрал.');
 }
 function byParticipant(b) {
-  const choose=owner(b);
+  const choose=owner(b),shares=convertedShares(b);
   let rows=ownFirst().map(id=>{
     const checked=b.people.includes(id), allowed=choose||id===state.me;
-    return row(avatar(id),label(id),'', (id in b.shares?amount(b.shares[id]):'')+
+    return row(avatar(id),label(id),'', (id in shares?amount(shares[id]):'')+
       (allowed?check(checked):checked?icon('Check',18):''),
       allowed?'participant:'+id:'',pressed(checked));
   }).join('');
@@ -364,19 +521,29 @@ function receipt(p) {
   const payer=owner(b);
   const {bar,text,missing}=receiptProgress(b);
   const mismatch=!b.expense&&!b.canAssign;
+  const pending=b.pendingCurrency&&!b.requestedCurrency;
+  const total=b.pendingCurrency?null:b.convertedTotal;
   const summary=section(`<div class="between">${nameLine(b.title,paidBy(b.owner))}
-      <b class="money aggregate">${b.total?money(b.total):'Нет итога'}</b></div>
-    ${bar}<div class="between sm light"><span>${text}</span>${b.byItem?
-      `<b class="${missing.length?'blue':'pos'}">${missing.length?'Осталось '+money(sum(missing)):'Всё готово'}</b>`:''}</div>
+      <b class="money aggregate">${total?money(total):b.total?money(b.total,b.currency,pending):'Нет итога'}</b></div>
+    ${b.pendingCurrency?'':rateInfo(b,b.total)}
+    ${bar}<div class="between sm light"><span>${text}</span>${b.byItem&&!b.pendingCurrency?
+      `<b class="${missing.length?'blue':'pos'}">${missing.length?'Осталось '+money(sum(missing),b.currency):'Всё готово'}</b>`:''}</div>
     ${b.photo||payer?`<div class="between">
       ${b.photo?button('photo',icon('Image',16)+'Оригинал','link'):''}
       ${payer?button('edit',icon('PencilLine',16)+(b.expense?'Изменить сумму':'Изменить чек'),'link'):''}
-    </div>`:''}`,'inset');
-  const discrepancy=mismatch?info((b.total?'Сумма позиций '+money(sum(b.items))+'. ':'Не удалось прочитать итог. ')+
+    </div>`:''}
+    ${payer&&!b.pendingCurrency?button('exchange',icon('ArrowRightLeft',16)+'Валюта и время оплаты','link'):''}`,'inset');
+  if (b.pendingCurrency) {
+    const lines=b.items.map(i=>row('',i.title||'Без названия',i.issue,amount(i.amount,b.currency,pending))).join('');
+    return summary+(payer?goButton('exchange','Выбрать валюту','ArrowRightLeft'):'')+
+      (lines?heading('Позиции')+section(lines,'compact'):'')+errorBox+
+      (payer?goButton('cancel',b.expense?'Отменить расход':'Отменить чек','','danger'):goButton('back','Готово','Check'));
+  }
+  const discrepancy=mismatch?info((b.total?'Сумма позиций '+money(sum(b.items),b.currency)+'. ':'Не удалось прочитать итог. ')+
     (payer?'Исправьте чек для выбора по позициям.':'Исправить чек может плательщик.')+
     (b.total?' Сейчас доступно деление поровну.':'')):'';
   const items=!b.byItem&&b.items.length?`<details><summary>Позиции чека · ${b.items.length}</summary>${
-    section(b.items.map(i=>row('',i.title||'Без названия',i.issue,amount(i.amount))).join(''),'compact')
+    section(b.items.map(i=>row('',i.title||'Без названия',i.issue,amount(i.amount,b.currency))).join(''),'compact')
   }</details>`:'';
   const unavailable=!b.total&&!b.canAssign;
   const choices=unavailable?'':(b.byItem?byItem(b,p):byParticipant(b));
@@ -389,65 +556,77 @@ function receipt(p) {
 function editData(b) {
   return {
     id:b?.id,revision:b?.revision,expense:b?.expense,photo:b?.photo,qr:b?.qr,nonce:nonce(),
-    lines:b?.items.length?b.items.map(i=>[i.title,fieldAmount(i.amount),i.issue]):[['',''],['','']],
-    target:fieldAmount(b?.qr||b?.total),
+    currency:b?.currency||groupCurrency(),hideUnit:b?.pendingCurrency&&!b.requestedCurrency,
+    lines:b?.items.length?b.items.map(i=>[i.title,numeric(i.amount,b.currency),i.issue]):[['',''],['','']],
+    target:numeric(b?.qr||b?.total,b?.currency),
   };
 }
 function edit(p) {
   const list=p.lines.map((l,i)=>`<div class="line receipt-input">
     <input maxlength="80" data-line="${i}" data-part="0" aria-label="Позиция ${i+1}" placeholder="Название" value="${esc(l[0])}">
-    <input inputmode="decimal" maxlength="16" data-line="${i}" data-part="1" aria-label="Сумма позиции ${i+1}" placeholder="₽" value="${esc(l[1])}">
+    <input inputmode="decimal" maxlength="16" data-line="${i}" data-part="1" aria-label="Сумма позиции ${i+1}" placeholder="0" value="${esc(l[1])}">
     ${circle('removeLine:'+i,'Trash2','Удалить позицию '+(i+1))}</div>
     ${l[2]?`<small class="lineissue">${icon('AlertTriangle',14)}${esc(l[2])}</small>`:''}`).join('');
   const manual=p.id==null;
-  const rows=p.expense?'':`<div class="between"><strong>Позиции</strong><small>Сумма в ₽</small></div>
+  const suffix=p.hideUnit?'':', '+esc(unit(p.currency));
+  const rows=p.expense?'':`<div class="between"><strong>Позиции</strong><small>Сумма${suffix}</small></div>
     ${list}${button('addLine',icon('Plus',17)+'Добавить позицию','link')}<div class="sep"></div>
     <div class="between"><b>Сумма позиций</b><strong class="money" id="subtotal"></strong></div>`;
   const target=manual?'':`${!p.expense?'<div class="sep"></div>':''}
-    <label>${p.qr?'Итог из QR':p.expense?'Сумма расхода':'Итог чека'}, ₽
-      <input name="checkTotal" inputmode="decimal" maxlength="16" placeholder="0,00" value="${esc(p.target)}" ${p.qr?'readonly':''}></label>
+    <label>${p.qr?'Итог из QR':p.expense?'Сумма расхода':'Итог чека'}${suffix}
+      <input name="checkTotal" inputmode="decimal" maxlength="16" placeholder="0" value="${esc(p.target)}" ${p.qr?'readonly':''}></label>
     ${!p.expense?'<div class="compare"><b id="match" aria-live="polite"></b></div>':''}`;
   const fresh=p.conflict&&bill(p.id);
   const conflict=fresh?info('В группе изменили расчёт. Сравните текущую версию с вашим вводом и выберите, какую оставить.')+
-    section(fresh.items.map(i=>row('',i.title,i.people.map(me).join(', '),amount(i.amount))).join('')+
-      row('','Итог в группе',fresh.byItem?'':fresh.people.map(me).join(', '),amount(fresh.total)),'compact')+
+    section(fresh.items.map(i=>row('',i.title,i.people.map(me).join(', '),amount(i.amount,fresh.currency))).join('')+
+      row('','Итог в группе',fresh.byItem?'':fresh.people.map(me).join(', '),amount(fresh.total,fresh.currency)),'compact')+
     goButton('reloadEdit','Загрузить из группы вместо моих правок','RotateCcw',''):'';
   return (p.photo?button('photo',icon('Image',18)+'Посмотреть оригинал','link invoice'):'')+
-    section(rows+target,'inset')+conflict+
+    section((manual?currencyFields(p)+'<div class="sep"></div>':'')+rows+target,'inset')+conflict+
     info(manual?'Голосование появится в группе «'+state.groupLabel+'». Долги изменятся после вашего подтверждения.':
       'После сохранения все отметки участников будут сброшены.')+
     errorBox+goButton('saveLines',manual?'Создать голосование':p.conflict?'Заменить моими данными и сбросить отметки':'Сохранить и сбросить отметки','Check');
 }
+function subtotal(p) {
+  const values=p.lines.filter(l=>l[0].trim()||l[1].trim()).map(l=>parse(l[1],p.currency));
+  return values.some(n=>n==null)?null:values.reduce((sum,n)=>sum+n,0);
+}
 function updateMatch(p) {
   if (p.expense) return;
-  const n=p.lines.reduce((a,l)=>a+(parse(l[1])||0),0);
-  stage.querySelector('#subtotal').textContent=money(n);
+  const n=subtotal(p);
+  stage.querySelector('#subtotal').textContent=n==null?'—':money(n,p.currency,p.hideUnit);
   const node=stage.querySelector('#match');
   if (!node) return;
-  const expected=parse(p.target), diff=expected-n;
+  const expected=parse(p.target,p.currency), diff=expected-n;
   node.className=!expected?'dim':diff?'neg':'pos';
-  node.textContent=!expected?'Сверьте итог с оригиналом':diff?
-    (diff>0?'Не хватает ':'Лишние ')+money(Math.abs(diff)):'Суммы совпадают';
+  node.textContent=n==null?'Проверьте суммы позиций':!expected?'Сверьте итог с оригиналом':diff?
+    (diff>0?'Не хватает ':'Лишние ')+money(Math.abs(diff),p.currency,p.hideUnit):'Суммы совпадают';
 }
 function submitLines(p) {
+  if (fxError(p)) return warn(fxError(p));
   const items=p.expense?[]:p.lines.filter(l=>l[0].trim()||l[1].trim())
-    .map(([text,value])=>({title:text.trim(),amount:parse(value)}));
+    .map(([text,value])=>({title:text.trim(),amount:parse(value,p.currency)}));
   if (!p.expense&&(!items.length||items.some(i=>!i.title||i.amount==null))) {
-    return warn('Введите название и сумму каждой позиции. У бесплатных позиций укажите 0.');
+    return warn('Введите название и сумму каждой позиции. У бесплатных позиций укажите 0. '+(p.hideUnit?'':fractionHint(p.currency)));
   }
-  const total=p.id==null?sum(items):parse(p.target);
-  if (!total||total>9999999999) return warn('Проверьте итог. Он должен быть больше нуля и не превышать 99 999 999,99 ₽.');
+  const total=p.id==null?sum(items):parse(p.target,p.currency);
+  if (!total||total>=10**(8+precision(p.currency))) return warn('Проверьте итог. До запятой допустимо до восьми цифр. '+(p.hideUnit?'':fractionHint(p.currency)));
   if (!p.expense&&sum(items)!==total) return warn('Сверьте итог с суммой позиций.');
-  if (p.id==null) return send({action:'manual',items,total,nonce:p.nonce});
+  if (p.id==null) return send({action:'manual',items,total,nonce:p.nonce,...fxData(p)});
   return mutate('edit',{items,total},p);
 }
 function submitExpense(p) {
-  const total=parse(p.value), title=p.title.trim();
-  if (!total) return warn('Введите сумму больше нуля. Например, 1 200,50');
+  if (fxError(p)) return warn(fxError(p));
+  const total=parse(p.value,p.currency), title=p.title.trim();
+  if (!total) return warn('Введите сумму больше нуля. '+fractionHint(p.currency));
   if (!title) return warn('Укажите назначение расхода.');
-  const parts=split(total,p.people);
-  if (!p.people.some(id=>id!==state.me&&parts[id]>0)) return warn('Выберите хотя бы одного друга с ненулевой долей.');
-  return send({action:'expense',title,total,people:p.people,nonce:p.nonce});
+  if (!p.people.some(id=>id!==state.me)) return warn('Выберите хотя бы одного друга.');
+  const converted=p.currency===groupCurrency()?total:p.quote?.convertedTotal;
+  const shares=split(converted,p.people);
+  if (converted!=null&&!p.people.some(id=>id!==state.me&&shares[id]>0)) {
+    return warn('Выберите друга с ненулевой долей или увеличьте сумму.');
+  }
+  return send({action:'expense',title,total,people:p.people,nonce:p.nonce,...fxData(p)});
 }
 function photo(p) {
   return `<div class="fullshot"><img alt="Оригинал чека" src="${esc(p.url)}" class="${p.zoom?'zoom':''}"></div>`+
@@ -457,8 +636,8 @@ function upload(p) {
   if (p.pending) return section(`<div class="scanning"><img alt="Чек" src="${esc(p.url)}"></div>
     <h2 role="status">Распознаю позиции…</h2><small>Не закрывайте приложение до завершения.</small>`,'minihero');
   return section(`<img class="preview" alt="Фото для распознавания" src="${esc(p.url)}">`,'inset')+
-    info('Бот распознает фото и отправит голосование в группу «'+state.groupLabel+'». Участники смогут открыть оригинал. Долги изменятся только после подтверждения.')+
-    errorBox+goButton('scan','Распознать и открыть голосование','ScanLine')+goButton('back','Отмена','','');
+    info('Бот распознает фото и отправит черновик в группу «'+state.groupLabel+'». Участники смогут открыть оригинал. После выбора валюты начнётся голосование.')+
+    errorBox+goButton('scan','Распознать и выбрать валюту','ScanLine')+goButton('back','Отмена','','');
 }
 async function pickFile(file,input) {
   const previous=picker;
@@ -484,12 +663,13 @@ async function pickFile(file,input) {
 }
 function confirmPage(p) {
   return section(`<h2 class="wrap">${esc(p.title)}</h2><p class="sm">${esc(p.message)}</p>`,'minihero')+
-    goButton('confirm',p.cta,'',p.action==='cancel'?'danger':'primary')+goButton('back','Назад к расчёту','','');
+    goButton('confirm',p.cta,'',p.action==='cancel'?'danger':'primary')+goButton('back',p.action==='setCurrency'?'Назад':'Назад к расчёту','','');
 }
 
 
 // Keep forms in memory. A suspended editor retains its original revision.
 const pages={
+  exchange:['Валюта и время',exchange],currencies:['Валюта операции',currencies],
   groups:['Выберите группу',groups],
   home:['Collector',home],bills:['Чеки',bills],history:['История',history],balance:['Баланс',balances],
   members:['Участники',members],detail:['Подробности',detail],pair:['Перевод',pair],pay:['Подтверждение',pay],
@@ -498,6 +678,7 @@ const pages={
   confirm:['Подтверждение',confirmPage],
 };
 function titleFor(p) {
+  if (p.view==='currencies'&&p.group) return 'Валюта расчётов';
   if (p.view==='bill'){
     const b=bill(p.id);
     if (b?.reviewing) return 'Проверка расчёта';
@@ -518,8 +699,9 @@ function render(position=null) {
   const html=pages[p.view][1](p);
   const showNav=!inside&&p.view!=='groups';
   stage.innerHTML=header(titleFor(p),inside)+`<main class="${showNav?'':'bottom'}">${html}</main>`+(showNav?footer():'');
-  if (p.view==='expense'||p.view==='dish') previewShares(p);
+  if (p.view==='dish') previewShares(p);
   if (p.view==='edit') updateMatch(p);
+  if (p.view==='expense'||p.view==='exchange'||(p.view==='edit'&&p.id==null)) updateQuote(p);
   if (inside) tg.BackButton?.show(); else tg.BackButton?.hide();
   if (position!=null) {
     window.scrollTo(0,position);
@@ -552,6 +734,7 @@ function clearPicker() {
   picker=null;
 }
 function stopPolling() {
+  stopQuote();
   polling?.abort();
   polling=null;
 }
@@ -588,6 +771,8 @@ function openBill(id,replaceStack=false) {
   const opts={id,person:state.me,mode:0};
   if (replaceStack) replace([{view:'bills'},{view:'bill',...opts}]);
   else go('bill',opts);
+  const b=bill(id);
+  if (b.pendingCurrency&&owner(b)) go('exchange',exchangeData(b));
 }
 function clearGroup() {
   stopPolling();
@@ -662,6 +847,7 @@ async function request(path,data,controller=new AbortController(),group=state?.g
       return {me:result.me,groups:result.groups.map(({key,title})=>({key,title}))};
     }
     if (!validKey(result.groupKey)||(group!=null&&result.groupKey!==group)) throw new ServiceError(403);
+    if (path==='/api'&&data.action==='quote') return result;
     if (typeof result.group!=='string'||!Array.isArray(result.people)||!Array.isArray(result.drafts)||
         !Array.isArray(result.debts)||!Array.isArray(result.history)) throw new ServiceError(500,'Недоступны данные группы.');
     return result;
@@ -743,7 +929,7 @@ async function start(key,me,choice) {
   } finally {setBusy(false)}
 }
 async function refreshAfterConflict(error) {
-  const old=route();
+  const old=route(),priorCurrency=groupCurrency();
   try {
     install(await loadState());
   } catch(err) {
@@ -751,14 +937,19 @@ async function refreshAfterConflict(error) {
     else notify(problemText(error)+' Обновите данные.');
     return;
   }
-  if (old.view==='pay') tab('balance');
+  if (priorCurrency!==groupCurrency()&&(old.view==='expense'||(old.view==='edit'&&old.id==null))) {
+    render();
+    return notify('Валюта расчётов теперь '+groupCurrency()+'. Проверьте сумму перед отправкой.');
+  }
+  if (old.view==='pay'||old.action==='setCurrency') tab('balance');
   else if (['upload','expense'].includes(old.view)||(old.view==='edit'&&old.id==null)) tab('history');
   else if (old.id!=null&&!bill(old.id)) tab('bills');
-  else if (old.view==='edit'&&old.id!=null&&!bill(old.id).reviewing) {
+  else if (old.view==='edit'&&old.id!=null&&!bill(old.id).reviewing&&
+           (bill(old.id).currency||groupCurrency())===old.currency) {
     old.conflict=true;
     old.revision=bill(old.id).revision;
     render();
-  } else if (['edit','confirm','dish'].includes(old.view)&&old.id!=null) back();
+  } else if (['edit','confirm','dish','exchange'].includes(old.view)&&old.id!=null) back();
   else render();
   notify(problemText(error));
 }
@@ -781,13 +972,17 @@ async function send(payload,endpoint='/api') {
     if (scan||action==='expense'||action==='manual') {
       if (state.focus!=null) openBill(state.focus,true);
       else tab('bills');
-      feedback=state.focus!=null?'Голосование открыто в группе':'Список чеков обновлён';
+      feedback=state.focus==null?'Список чеков обновлён':bill(state.focus)?.pendingCurrency?
+        'В группе создан черновик':'Голосование открыто в группе';
+    } else if (action==='setCurrency') {
+      tab('balance');
+      feedback='Валюта расчётов · '+groupCurrency();
     } else if (action==='save'||action==='settle') {
       tab('balance');
       feedback=action==='save'?'Расчёт завершён':'Возврат учтён';
     } else if (action==='cancel') {
       tab('bills');feedback='Расчёт отменён';
-    } else if (['dish','edit','confirm'].includes(old.view)) {
+    } else if (['dish','edit','confirm','exchange'].includes(old.view)) {
       back();
     } else {
       render(['review','reopen'].includes(action)?0:null);
@@ -798,7 +993,10 @@ async function send(payload,endpoint='/api') {
     if (unauth(err)) return launchScreen(problemText(err),'groups');
     if (scan) {old.pending=false;render(0)}
     if (err.code===409) await refreshAfterConflict(err);
-    else warn(problemText(err));
+    else {
+      if (['expense','exchange','edit'].includes(old.view)) updateQuote(old);
+      warn(problemText(err));
+    }
   } finally {setBusy(false)}
 }
 function mutate(action,extra={},source=bill(route().id)) {
@@ -816,7 +1014,7 @@ async function sync(force=false) {
   try {
     const updated=await loadState(active);
     if (active!==polling||p!==route()||busy) return;
-    const different=['group','people','drafts','version'].some(key=>JSON.stringify(state[key])!==JSON.stringify(updated[key]));
+    const different=['group','people','drafts','version','groupCurrency','canSetCurrency'].some(key=>JSON.stringify(state[key])!==JSON.stringify(updated[key]));
     if (!different) return;
     const before=p.view==='bill'&&bill(p.id);
     install(updated);
@@ -845,7 +1043,40 @@ function handle(cmd,a,z) {
     case 'refresh':return send({action:'state'});
     case 'members':return go('members');
     case 'filter':p.filter=k;return render();
-    case 'expense':return go('expense',{value:'',title:'',people:[state.me],nonce:nonce()});
+    case 'expense':return go('expense',{value:'',title:'',people:[state.me],currency:groupCurrency(),nonce:nonce()});
+    case 'exchange':
+      if (b&&owner(b)&&!b.reviewing) go('exchange',exchangeData(b));
+      return;
+    case 'applyCurrency':
+      if (fxError(p)) return warn(fxError(p));
+      return mutate('currency',fxData(p),p);
+    case 'groupCurrency':
+      if (state.canSetCurrency&&!state.debts.length&&!state.drafts.length) {
+        go('currencies',{currency:groupCurrency(),group:true});
+      }
+      return;
+    case 'choose':return go('currencies',{currency:p.currency});
+    case 'chooseCurrency':{
+      if (!Object.hasOwn(state.currencies||{RUB:2},a)) return;
+      if (p.group) {
+        if (p.currency===a) return back();
+        return go('confirm',{action:'setCurrency',currency:a,title:'Валюта расчётов · '+a+'?',
+          message:'Новые долги и возвраты группы «'+state.groupLabel+'» будут в '+a+'. Валюта прошлых операций сохранится.',
+          cta:'Перейти на '+a});
+      }
+      stack.at(-2).currency=a;
+      return back();
+    }
+    case 'customTime':
+      p.editTime=true;
+      p.occurredAt??=Math.floor(Date.now()/1000);
+      p.local=localTime(p.occurredAt);
+      return render();
+    case 'resetTime':
+      p.editTime=false;
+      p.occurredAt=p.originalTime;
+      p.quoteKey=null;
+      return render();
     case 'person':p.people=toggle(p.people,k);return render();
     case 'allPeople':p.people=p.people.length===ids.length?[]:[...ids];return render();
     case 'detail':return go('detail',{id:k});
@@ -893,7 +1124,7 @@ function handle(cmd,a,z) {
     case 'setAll':return mutate('participants',{people:ids.every(id=>b.people.includes(id))?[]:ids});
     case 'dish':{
       const item=b.items[k];
-      return go('dish',{id:p.id,index:k,revision:b.revision,title:item.title,value:item.amount,people:[...item.people]});
+      return go('dish',{id:p.id,index:k,revision:b.revision,title:item.title,value:item.amount,currency:b.currency,people:[...item.people]});
     }
     case 'saveDish':return mutate('claim',{index:p.index,people:p.people},p);
     case 'cancel':return go('confirm',{id:b.id,revision:b.revision,action:'cancel',
@@ -903,7 +1134,7 @@ function handle(cmd,a,z) {
       title:b.byItem?'Разделить поровну?':'Вернуться к позициям?',
       message:b.byItem?'Проверьте состав участников после переключения. Вы сможете добавить или убрать людей.':
         'У каждого блюда будут свои участники. Проверьте отметки перед расчётом.',cta:b.byItem?'Разделить поровну':'К позициям'});
-    case 'confirm':return mutate(p.action,{},p);
+    case 'confirm':return p.action==='setCurrency'?send({action:p.action,currency:p.currency}):mutate(p.action,{},p);
     case 'review':{
       if (!b.byItem&&!b.people.length) return warn('Выберите участников расчёта.');
       if (b.expense&&!hasDebt(b)) return warn('Выберите хотя бы одного друга с ненулевой долей.');
@@ -923,15 +1154,29 @@ stage.addEventListener('input',event=>{
   if (!state||!p||el.isConnected===false) return;
   const box=stage.querySelector('.err');
   if (box) box.textContent='';
+  if (p.view==='currencies'&&el.name==='currencySearch') {
+    p.search=el.value;
+    stage.querySelector('#fx-results').innerHTML=currencyRows(p);
+    return;
+  }
+  if (el.name==='paidAt') {
+    p.local=el.value;
+    p.occurredAt=Math.floor(new Date(p.local).getTime()/1000);
+    updateQuote(p);
+    return;
+  }
   if (p.view==='expense') {
-    if (el.name==='amount') p.value=el.value;
+    if (el.name==='amount') {
+      p.value=el.value;
+      updateQuote(p);
+    }
     if (el.name==='title') p.title=el.value;
-    previewShares(p);
   }
   if (p.view==='edit') {
     if (el.name==='checkTotal'&&!p.qr) p.target=el.value;
     else if (el.dataset.line!=null) p.lines[+el.dataset.line][+el.dataset.part]=el.value;
     updateMatch(p);
+    if (p.id==null&&el.dataset.part==='1') updateQuote(p);
   }
 });
 stage.addEventListener('submit',event=>{

@@ -310,5 +310,38 @@ html[data-theme="dark"] body {background:#13151f}
 #collector-mini .hero {user-select:none}
 #collector-mini .pick .cut {display:block}
 #collector-mini .foot {min-height:64px}
+
+/* Preserve the amount and its unit together even on a narrow WebView. */
+#collector-mini .money:not(.net){white-space:normal;overflow-wrap:anywhere;min-width:0}
+#collector-mini .row .money,#collector-mini .totals b{max-width:60%;text-align:right}
+#collector-mini .totals b{max-width:100%;text-align:left}
+#collector-mini .net.long{white-space:normal;overflow-wrap:anywhere}
+#collector-mini .net.long+.art{display:none}
+#collector-mini .fx-entry{align-items:flex-end;gap:8px}
+#collector-mini .fx-entry .suminput{padding:10px 12px;font-size:clamp(20px,5.8cqw,26px);height:52px}
+#collector-mini .fx-button{color:var(--blue);background:var(--soft);border-radius:13px;
+  padding:0 12px;gap:4px;flex:none;min-height:52px;font-size:16px}
+#collector-mini .fx-button svg{transform:rotate(90deg)}
+#collector-mini .fx-entry>span{align-self:center}
+#collector-mini .fx-entry b{display:block}
+#collector-mini .fx-entry+label,#collector-mini .fx-draft h2{margin:12px 0}
+#collector-mini .fx-draft .fx-entry{margin-top:14px}
+#collector-mini .fx-time{min-height:44px;width:100%;font-size:13px;color:var(--blue)}
+#collector-mini .fx-time span:first-child{color:var(--dim);margin-right:auto;font-weight:500}
+#collector-mini input[type="datetime-local"]{max-width:100%;appearance:none}
+#collector-mini .fx-info{font-size:14px;overflow-wrap:anywhere}
+#collector-mini .fx-info:not(:first-child){margin-top:6px}
+#collector-mini #fx-preview:not(:empty){border-radius:14px;margin:6px 0 12px;padding:12px;background:var(--soft);
+  color:var(--blue);overflow-wrap:anywhere;font-size:14px}
+#collector-mini #fx-preview small{color:var(--ink)}
+#collector-mini .fx-search{position:sticky;z-index:2;background:var(--bg);padding-bottom:10px;
+  top:calc(67px + var(--tg-content-safe-area-inset-top,0px) + var(--tg-safe-area-inset-top,0px))}
+#collector-mini .fx-search input{background:var(--paper);margin:0}
+#collector-mini .fx-code{min-width:48px;color:var(--blue)}
+#collector-mini #fx-results .rowname::first-letter{text-transform:uppercase}
+@container (max-width:351px) {
+  #collector-mini .fx-button{font-size:14px;padding-inline:9px}
+  #collector-mini .fx-time{gap:4px;font-size:12px}
+}
 #collector-mini details {margin-top:12px}
 #collector-mini summary {padding:12px 4px;color:var(--blue);font-weight:600;cursor:pointer}

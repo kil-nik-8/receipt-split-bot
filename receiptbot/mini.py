@@ -6,8 +6,9 @@ import json
 import re
 import secrets
 from contextlib import suppress
+from copy import copy
 from functools import partial
-from time import monotonic
+from time import monotonic, time
 from urllib.parse import urlsplit
 
 from aiohttp import web
@@ -17,6 +18,8 @@ from telegram.ext import ApplicationHandlerStop, CommandHandler, filters
 
 from . import mini_logic
 from .bot import Draft, display_name
+from .currency import require_currency
+from .fx import NoRate, check_total, get_quote, operation_time, prepare_currency, select_currency
 from .mentions import send_text
 from .mini_auth import Denied, identity
 from .replies import DRAFT_TTL, delete_group_input, track_bill
@@ -244,6 +247,7 @@ class GroupRequest:
                      (member.status == "restricted" and member.is_member))):
             raise Denied
         self.person = member.user
+        self.admin = member.status in ("creator", "administrator")
 
     async def load_title(self, *, refresh=False):
         self.check_access()
@@ -268,30 +272,81 @@ class GroupRequest:
         if request.path == "/photo":
             return await self.photo(data.get("id"))
         if request.path == "/scan":
+            uploaded = int(time())
             draft = await self.scan(request)
             async with self.bot.changes:
                 await self.authorize()
+                prepare_currency(draft, self.bot.ledger.currency(self.chat), uploaded)
                 focus, notice = await self.create(draft)
         elif data.get("action") == "state":
             focus = next((mid for (chat, mid), d in self.bot.drafts.items()
                           if chat == self.chat and view and d.app_url and d.app_url.endswith("=" + view)), None)
             notice = None
         else:
-            queued = self.bot.changes.locked()
-            async with self.bot.changes:
-                if queued:
-                    await self.authorize()
-                self.check_access()
-                try:
-                    focus, notice = await self.change(data)
-                except ValueError as exc:
-                    raise Problem(400, str(exc)) from None
+            try:
+                # Never wait for the public FX provider while holding the bot's write lock.
+                if data.get("action") == "quote":
+                    return await self.preview_quote(data)
+                prepared = await self.prepare(data)
+                queued = self.bot.changes.locked()
+                async with self.bot.changes:
+                    if queued or (prepared and prepared.currency != prepared.group_currency):
+                        await self.authorize()
+                    self.check_access()
+                    focus, notice = await self.change(data, prepared)
+            except ValueError as exc:
+                raise Problem(400, str(exc)) from None
         self.check_access()
         result = mini_logic.state(self.bot, self.chat, self.uid, self.title, focus)
         result["groupKey"] = self.mini.key(self.chat)
+        result["canSetCurrency"] = self.admin
         if notice:
             result["notice"] = notice
         return web.json_response(result)
+
+    async def preview_quote(self, data):
+        currency = require_currency(data.get("currency"))
+        group = self.bot.ledger.currency(self.chat)
+        draft = self.active(data["id"]) if "id" in data else None
+        at = operation_time(data.get("occurredAt", draft.occurred_at if draft else None))
+        total = mini_logic.amount(data["total"], currency) if "total" in data else None
+        if draft and draft.quote and draft.currency == currency and draft.occurred_at == at:
+            quote = draft.quote
+        else:
+            quote = await get_quote(currency, group, at)
+        self.check_access()
+        return web.json_response({**quote.as_dict(), "me": self.uid, "groupKey": self.mini.key(self.chat),
+                                  "convertedTotal": check_total(quote, total)})
+
+    def checked_draft(self, data):
+        draft = self.active(data.get("id"))
+        if type(data.get("revision")) is not int or data["revision"] != draft.revision:
+            raise Problem(409, STALE)
+        return draft
+
+    async def prepare(self, data):
+        """Calculate on a detached draft. Recheck revision and group before publishing."""
+        action = data.get("action")
+        if action not in ("expense", "manual", "currency"):
+            return None
+        group = self.bot.ledger.currency(self.chat)
+        if action == "currency":
+            draft = self.checked_draft(data)
+            if draft.owner != self.uid:
+                raise ValueError("Валюту выбирает плательщик.")
+            updated = copy(draft)
+            await select_currency(updated, data.get("currency"), data.get("occurredAt"))
+            return updated
+        # Older clients only supported RUB. Do not silently reinterpret their amounts.
+        if data.get("groupCurrency", "RUB") != group:
+            raise Problem(409, STALE)
+        draft = mini_logic.create_draft(self.chat, self.uid, self.bot.names(self.chat), data)
+        prepare_currency(draft, group, data.get("occurredAt"), input_currency=draft.currency)
+        try:
+            await select_currency(draft, draft.currency)
+        except NoRate:
+            draft.requested_currency = draft.currency
+        return draft
 
     def active(self, mid):
         draft = self.bot.drafts.get((self.chat, mid)) if type(mid) is int else None
@@ -355,21 +410,31 @@ class GroupRequest:
                          mid, draft=True, lifetime=DRAFT_TTL)
         return mid, None
 
-    async def change(self, data):
+    async def change(self, data, prepared=None):
         uid = self.uid
         action, chat, ledger = data.get("action"), self.chat, self.bot.ledger
+        if prepared and prepared.group_currency != ledger.currency(chat):
+            raise Problem(409, STALE)
+        if action == "setCurrency":
+            if not self.admin:
+                raise Problem(400, "Менять валюту расчётов может только администратор группы.")
+            if any(cid == chat and not d.private and d.expires > monotonic()
+                   for (cid, _), d in self.bot.drafts.items()):
+                raise ValueError("Завершите или отмените открытые расчёты группы.")
+            ledger.set_currency(chat, data.get("currency"))
+            return None, None
         if action in ("expense", "manual"):
-            draft = mini_logic.create_draft(chat, uid, self.bot.names(chat), data)
-            return await self.create(draft)
+            mid, notice = await self.create(prepared)
+            if prepared.pending_currency and not notice:
+                notice = "Курс недоступен. Черновик сохранён, повторите выбор валюты позже."
+            return mid, notice
         if action == "settle":
             debtor, current = data.get("from"), data.get("version")
             if type(debtor) is not int or type(current) is not int or not ledger.settle(chat, debtor, uid, current):
                 raise Problem(409, "Баланс изменился или перевод уже учтён.")
             return None, None
         mid = data.get("id")
-        draft = self.active(mid)
-        if type(data.get("revision")) is not int or data["revision"] != draft.revision:
-            raise Problem(409, STALE)
+        draft = self.checked_draft(data)
         notice = None
         closing = action in ("save", "cancel")
         if closing:
@@ -384,7 +449,12 @@ class GroupRequest:
                     await delete_group_input(self.tg, group, draft.expense_reply_id)
             keyboard = None
         else:
-            mini_logic.mutate(draft, uid, self.bot.names(chat), data)
+            if action == "currency":
+                if draft.token != prepared.token or draft.owner != uid:
+                    raise Problem(409, STALE)
+                self.bot.drafts[chat, mid] = draft = prepared
+            else:
+                mini_logic.mutate(draft, uid, self.bot.names(chat), data)
             text, keyboard = draft.preview(self.bot.names(chat))
             messages = [text]
         # A Telegram outage after a ledger commit must never trigger a second charge.

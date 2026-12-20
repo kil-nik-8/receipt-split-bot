@@ -9,13 +9,15 @@ import re
 from time import monotonic
 from typing import TYPE_CHECKING
 
+from .currency import CURRENCIES, require_currency
+from .fx import check_total, debt_shares
 from .types import Item, Receipt
 from .voting import portions
 
 if TYPE_CHECKING:
     from .bot import Bot, Draft
 
-MAX_TOTAL = 9_999_999_999  # Eight ruble digits, as in /expense, and two kopeck digits.
+MAX_TOTAL = 9_999_999_999  # Default limit for RUB, in kopecks.
 MAX_ITEMS = 200
 NONCE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", re.ASCII | re.I)
 
@@ -35,13 +37,22 @@ def _view(message: int, draft: Draft) -> dict:
          "people": sorted(draft.claims.get(index, ()))}
         for index, option in enumerate(draft.options)
     ]
+    has_shares = draft.total and (draft.by_item or draft.people) and not draft.pending_currency
+    quote = draft.quote
+    converted = quote.convert(draft.total) if quote and draft.total else draft.total
     return {
         "id": message, "revision": draft.revision, "owner": draft.owner,
         "title": draft.expense_name or f"Чек №{message}", "expense": bool(draft.expense_name),
         "total": draft.total, "qr": draft.receipt.qr_total,
         "byItem": draft.by_item, "canAssign": draft.can_assign, "reviewing": draft.reviewing,
         "people": sorted(draft.people), "items": items,
-        "shares": draft.shares() if draft.total and (draft.by_item or draft.people) else {},
+        "currency": draft.currency, "groupCurrency": draft.group_currency, "occurredAt": draft.occurred_at,
+        "rate": str(quote.rate) if quote else None, "rateAt": quote.rate_at if quote else None,
+        "source": quote.source if quote else "", "pendingCurrency": draft.pending_currency,
+        "requestedCurrency": draft.requested_currency,
+        "convertedTotal": None if draft.pending_currency else converted,
+        "shares": draft.shares() if has_shares else {},
+        "convertedShares": debt_shares(draft) if has_shares else {},
         "photo": bool(getattr(draft, "photo_file_id", None) or getattr(draft, "photo_data", None)),
     }
 
@@ -56,7 +67,7 @@ def state(bot: Bot, chat: int, user: int, group: str, focus: int | None = None) 
     drafts = [_view(message, draft) for (cid, message), draft in bot.drafts.items()
               if cid == chat and not draft.private and draft.expires > now]
     return {
-        "me": user, "group": group,
+        "me": user, "group": group, "currencies": CURRENCIES, "groupCurrency": bot.ledger.currency(chat),
         "people": [{"id": uid, "name": name} for uid, name in names.items()],
         "version": bot.ledger.version(chat),
         "debts": [{"from": sender, "to": receiver, "amount": amount}
@@ -75,14 +86,14 @@ def _title(value) -> str:
     raise ValueError("Укажите название от 1 до 80 символов.")
 
 
-def _amount(value, *, free=False) -> int:
+def amount(value, currency, *, free=False) -> int:
     minimum = 0 if free else 1
-    if type(value) is not int or not minimum <= value <= MAX_TOTAL:
-        raise ValueError("Проверьте сумму. Максимум — 99 999 999,99 ₽.")
+    if type(value) is not int or not minimum <= value < 10 ** (8 + CURRENCIES[require_currency(currency)]):
+        raise ValueError("Проверьте сумму и валюту. Максимум 8 цифр до запятой.")
     return value
 
 
-def _items(data: dict, total: int) -> list[Item]:
+def _items(data: dict, total: int, currency: str) -> list[Item]:
     rows = data.get("items")
     if not isinstance(rows, list) or not 1 <= len(rows) <= MAX_ITEMS:
         raise ValueError(f"В чеке должно быть от 1 до {MAX_ITEMS} позиций.")
@@ -90,7 +101,7 @@ def _items(data: dict, total: int) -> list[Item]:
     for row in rows:
         if not isinstance(row, dict):
             raise ValueError("Проверьте позиции чека.")
-        items.append(Item(_title(row.get("title")), _amount(row.get("amount"), free=True)))
+        items.append(Item(_title(row.get("title")), amount(row.get("amount"), currency, free=True)))
     if sum(item.amount for item in items) != total:
         raise ValueError("Сумма позиций не совпадает с итогом.")
     return items
@@ -114,20 +125,23 @@ def create_draft(chat: int, user: int, names: dict[int, str], data: dict) -> Dra
     if action not in ("manual", "expense") or not isinstance(nonce, str) or not NONCE.fullmatch(nonce):
         raise ValueError("Не удалось создать расход. Откройте форму заново.")
     token = f"mini:{action}:{chat}:{user}:{nonce.lower()}"
-    total = _amount(data.get("total"))
+    currency = require_currency(data.get("currency", "RUB"))
+    total = amount(data.get("total"), currency)
     if action == "manual":
-        return Draft(user, token, Receipt(_items(data, total), total))
+        return Draft(user, token, Receipt(_items(data, total, currency), total), currency=currency)
     people = _people(data, names)
     if not people:
         raise ValueError("Выберите участников.")
-    draft = Draft(user, token, Receipt([], total), expense_name=_title(data.get("title")))
+    draft = Draft(user, token, Receipt([], total), expense_name=_title(data.get("title")), currency=currency)
     # A payer who bought something for friends can opt out of sharing the cost.
     draft.people = people
     return draft
 
 
 def _edit(draft: Draft, data: dict):
-    total = _amount(data.get("total"))
+    total = amount(data.get("total"), draft.currency)
+    if draft.quote:
+        check_total(draft.quote, total)
     if draft.expense_name:
         if data.get("items") != []:
             raise ValueError("У расхода нет позиций.")
@@ -135,7 +149,7 @@ def _edit(draft: Draft, data: dict):
     else:
         if draft.receipt.qr_total and total != draft.receipt.qr_total:
             raise ValueError("Итог должен совпадать с суммой из QR.")
-        items = _items(data, total)
+        items = _items(data, total, draft.currency)
     # Finish validation before invalidating any Telegram callbacks or votes.
     options = portions(items)
     draft.items, draft.total, draft.options = items, total, options
@@ -152,6 +166,8 @@ def mutate(draft: Draft, user: int, names: dict[int, str], data: dict):
     if draft.private or type(user) is not int or user not in names or not isinstance(data, dict):
         raise ValueError("Нет доступа к расчёту.")
     action = data.get("action")
+    if draft.pending_currency and action != "edit":
+        raise ValueError("Сначала плательщик должен выбрать валюту.")
     if action in ("mode", "review", "reopen"):
         draft.click(action, 0, user, names)
         return

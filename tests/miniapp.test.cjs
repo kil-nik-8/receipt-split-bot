@@ -19,15 +19,20 @@ async function open({signed=true,me=2,focus=8,search='',initial,groups=choices}=
     items:[{title:'<img src=x>',amount:999,people:[1]},{title:'Вода',amount:0,people:[]}]
   };
   const state={
+    groupCurrency:'RUB',currencies:{RUB:2,EUR:2,USD:2,JPY:0,KWD:3,THB:2},canSetCurrency:false,
     me,focus,groupKey,group:'& <friends>',people:[{id:1,name:'<b>Паша</b>'},{id:2,name:'Лена'}],
     version:3,debts:[{from:2,to:1,amount:500}],history:[],drafts:[draft]
   };
   const calls=[],events={},status={},revoked=[],error={scrollIntoView(){}};
+  const preview={},split={},results={},timers=new Map();
   const stage={
     innerHTML:'',addEventListener(key,fn){events[key]=fn},setAttribute(){},
     querySelector(s){
       if(s==='.err') return error;
-      return ['#subtotal','#match','#split'].includes(s)?{}:null;
+      if(s==='#fx-preview'&&this.innerHTML.includes('id="fx-preview"')) return preview;
+      if(s==='#fx-results') return results;
+      if(s==='#split') return split;
+      return ['#subtotal','#match'].includes(s)?{}:null;
     },
     querySelectorAll(){return []}
   };
@@ -37,7 +42,15 @@ async function open({signed=true,me=2,focus=8,search='',initial,groups=choices}=
     querySelector(s){return s==='#collector-screen'?stage:s==='#collector-status'?status:s==='#gallery'?file:{innerHTML:''}}
   };
   const app={
-    calls,draft,state,stage,error,status,file,revoked,
+    calls,draft,state,stage,error,status,file,revoked,preview,split,results,
+    async tick(){
+      for (const [fn,ms] of timers) {
+        if (ms!==320) continue;
+        timers.delete(fn);
+        fn();
+      }
+      await flush();
+    },
     press(act){events.click({target:{closest:()=>({dataset:{act}})}})},
     async click(act){
       assert.ok(stage.innerHTML.includes('data-act="'+act+'"'),act);
@@ -58,7 +71,7 @@ async function open({signed=true,me=2,focus=8,search='',initial,groups=choices}=
     AbortController,URLSearchParams,crypto:webcrypto,
     URL:{createObjectURL:URL.createObjectURL,revokeObjectURL(url){revoked.push(url);URL.revokeObjectURL(url)}},
     Image:class { naturalWidth=960;naturalHeight=1280;async decode(){await app.decode?.()} },
-    setTimeout(){},clearTimeout(){},setInterval(fn){app.sync=()=>fn(true)},
+    setTimeout(fn,ms){timers.set(fn,ms);return fn},clearTimeout(fn){timers.delete(fn)},setInterval(fn){app.sync=()=>fn(true)},
     async fetch(path,{headers,body,signal,referrerPolicy}){
       const data=path==='/scan'?body:JSON.parse(body);
       calls.push({path,headers,data,signal,referrerPolicy});
@@ -166,7 +179,8 @@ test('enter expense with decimal comma and preserve nonce when retrying',async()
   await a.submit();
   const {nonce}=a.calls[1].data;
   assert.match(nonce,/^[a-f0-9-]{36}$/);
-  assert.deepEqual(a.calls[1].data,{action:'expense',title:'Такси',total:120050,people:[1,2],nonce});
+  assert.deepEqual(a.calls[1].data,{action:'expense',title:'Такси',total:120050,people:[1,2],nonce,
+    currency:'RUB',groupCurrency:'RUB'});
   await a.submit();
   assert.equal(a.calls.at(-1).data.nonce,nonce);
 });
@@ -207,7 +221,7 @@ test('photo flows require explicit upload consent and use same-origin endpoints'
   const image=new Blob(['receipt'],{type:'image/jpeg'});
   await a.upload(image);
   assert.equal(a.calls.length,2);
-  assert.match(a.stage.innerHTML,/отправит голосование/);
+  assert.match(a.stage.innerHTML,/отправит черновик в группу.*После выбора валюты начнётся голосование/);
   await a.click('scan');
   assert.equal(a.calls.at(-1).path,'/scan');
   assert.equal(a.calls.at(-1).data,image);
@@ -456,4 +470,247 @@ test('late image decode cannot move a photo between groups',async()=>{
   assert.match(a.stage.innerHTML,/Ужин в горах/);
   assert.doesNotMatch(a.stage.innerHTML,/blob:|data-act="scan"/);
   assert.ok(!a.calls.some(c=>c.path==='/scan'));
+});
+
+const when=1700000013;
+const eur={currency:'EUR',groupCurrency:'RUB',rate:'89.025',rateAt:when-999,occurredAt:when,
+  source:'Часовой источник',convertedTotal:534150};
+const quote=(a,q=eur)=>json({me:a.state.me,groupKey,...q});
+
+test('search by name or ISO, keep amount and title, preview the server quote, pin its timestamp on submission',async()=>{
+  const a=await open({me:1,focus:null});
+  await a.click('expense');
+  a.input('amount','60');
+  a.input('title','Ужин <тест>');
+  await a.click('person:2');
+  await a.click('choose');
+  a.input('currencySearch','баТ');
+  assert.match(a.results.innerHTML,/chooseCurrency:THB/);
+  assert.doesNotMatch(a.results.innerHTML,/chooseCurrency:EUR/);
+  a.input('currencySearch','EuR');
+  assert.match(a.results.innerHTML,/chooseCurrency:EUR/);
+  await a.click('chooseCurrency:EUR');
+  assert.match(a.stage.innerHTML,/value="Ужин &lt;тест&gt;"/);
+  assert.match(a.stage.innerHTML,/value="60"/);
+  a.reply=body=>body.action==='quote'?quote(a):undefined;
+  await a.tick();
+  assert.deepEqual(a.calls.at(-1).data,{action:'quote',currency:'EUR',total:6000});
+  assert.equal(a.calls.at(-1).headers['X-Group'],groupKey);
+  assert.match(a.preview.innerHTML,/5\s?341,50\s₽/);
+  assert.match(a.preview.innerHTML,/89,025/);
+  assert.match(a.preview.innerHTML,/Часовой источник/);
+  assert.match(a.split.textContent,/2\s?670,75\s₽/);
+  await a.submit();
+  const data=a.calls.at(-1).data;
+  assert.deepEqual(data,{action:'expense',currency:'EUR',groupCurrency:'RUB',occurredAt:when,
+    title:'Ужин <тест>',total:6000,people:[1,2],nonce:data.nonce});
+});
+
+test('manual foreign receipt uses the currency precision, user clock and actual local timezone',async()=>{
+  const a=await open({focus:null});
+  await a.click('tab:bills');
+  await a.click('manual');
+  await a.click('choose');
+  await a.click('chooseCurrency:KWD');
+  await a.click('customTime');
+  a.input('paidAt','2024-12-01T04:03');
+  a.input('', 'Чай',{line:'0',part:'0'});
+  a.input('', '1,205',{line:'0',part:'1'});
+  await a.click('saveLines');
+  const data=a.calls.at(-1).data;
+  assert.deepEqual(data,{action:'manual',groupCurrency:'RUB',currency:'KWD',
+    occurredAt:new Date(2024,11,1,4,3).getTime()/1000,total:1205,items:[{title:'Чай',amount:1205}],nonce:data.nonce});
+});
+
+test('a group with no fractional unit rejects decimal expenses and future dates before sending',async()=>{
+  const a=await open({me:1,focus:null});
+  a.state.groupCurrency='JPY';
+  await a.sync();
+  assert.match(a.stage.innerHTML,/500\sJPY/);
+  await a.click('expense');
+  a.input('title','Поезд');
+  a.input('amount','10,01');
+  await a.click('person:2');
+  await a.submit();
+  assert.match(a.error.textContent,/целая/);
+  a.input('amount','10');
+  await a.click('customTime');
+  a.input('paidAt','2099-12-01T12:15');
+  await a.submit();
+  assert.match(a.error.textContent,/в прошлом/);
+  assert.equal(a.calls.length,2);
+  await a.click('resetTime');
+  await a.submit();
+  assert.equal(a.calls.at(-1).data.total,10);
+  assert.equal(a.calls.at(-1).data.currency,'JPY');
+  assert.equal(a.calls.at(-1).data.groupCurrency,'JPY');
+});
+
+test('a pending receipt link opens the original draft with seconds preserved, not a second expense',async()=>{
+  const a=await open({me:1,focus:null});
+  const draft={...a.draft,total:6000,qr:null,pendingCurrency:true,currency:'RUB',groupCurrency:'RUB',
+    occurredAt:when,title:'Ужин',items:[],photo:false,expense:true,byItem:false,canAssign:false};
+  const initial={...a.state,drafts:[draft],focus:8};
+  const b=await open({me:1,initial:json(initial),search:'?launch=receipt_origin'});
+  assert.match(b.stage.innerHTML,/Ужин/);
+  assert.match(b.stage.innerHTML,/Выберите валюту покупки/);
+  assert.doesNotMatch(b.stage.innerHTML,/data-act="participant:/);
+  await b.click('choose');
+  await b.click('chooseCurrency:EUR');
+  b.reply=data=>data.action==='quote'?quote(b):json({...initial,drafts:[{...draft,...eur,pendingCurrency:false,
+    convertedShares:{1:267075,2:267075},people:[1,2],revision:8}]});
+  await b.tick();
+  assert.deepEqual(b.calls.at(-1).data,{action:'quote',currency:'EUR',total:6000,occurredAt:when,id:8});
+  await b.click('applyCurrency');
+  assert.deepEqual(b.calls.at(-1).data,{action:'currency',currency:'EUR',groupCurrency:'RUB',id:8,revision:7,occurredAt:when});
+  assert.match(b.stage.innerHTML,/5\s?341,50\s₽/);
+  assert.match(b.stage.innerHTML,/60\sEUR/);
+  assert.match(b.stage.innerHTML,/2\s?670,75\s₽/);
+  assert.match(b.stage.innerHTML,/data-act="participant:2"/);
+  assert.ok(!b.calls.some(c=>c.data.action==='expense'));
+  const other=await open({initial:json({...initial,me:2})});
+  assert.match(other.stage.innerHTML,/Плательщик выбирает валюту/);
+  assert.doesNotMatch(other.stage.innerHTML,/data-act="(exchange|choose|review|claim|participant)/);
+});
+
+test('photo sign-off uses a rescaled preview for JPY and does not invent a fractional amount', async()=>{
+  const a=await open({me:1,focus:null});
+  await a.click('tab:bills');
+  await a.upload(new Blob(['receipt'],{type:'image/jpeg'}));
+  Object.assign(a.draft,{currency:'RUB',pendingCurrency:true,total:150000,qr:150000,occurredAt:when});
+  a.state.focus=8;
+  await a.click('scan');
+  assert.match(a.stage.innerHTML,/Выберите валюту покупки/);
+  await a.click('choose');
+  await a.click('chooseCurrency:JPY');
+  a.reply=()=>quote(a,{...eur,currency:'JPY',rate:'0.500',convertedTotal:75000});
+  await a.tick();
+  assert.equal(a.calls.at(-1).data.total,1500);
+  assert.match(a.preview.innerHTML,/750\s₽/);
+  await a.click('back');
+  assert.match(a.stage.innerHTML,/Выбрать валюту/);
+  assert.doesNotMatch(a.stage.innerHTML,/data-act="claim/);
+});
+
+test('review, balances and item preview use the right distinct units, including a foreign editor',async()=>{
+  const a=await open({me:1});
+  Object.assign(a.draft,eur,{total:6000,qr:6000,shares:{1:3000,2:3000},convertedShares:{1:267075,2:267075},
+    items:[{title:'Паста',amount:6000,people:[1,2]}]});
+  await a.sync();
+  assert.match(a.stage.innerHTML,/2\s?670,75\s₽/);
+  assert.match(a.stage.innerHTML,/60\sEUR/);
+  await a.click('edit');
+  assert.match(a.stage.innerHTML,/Итог из QR, EUR/);
+  await a.click('back');
+  a.reply=body=>{if(body.action==='review') a.draft.reviewing=true};
+  await a.click('review');
+  assert.match(a.stage.innerHTML,/2\s?675,75\s₽/); // Previous balance was 5 RUB.
+  assert.match(a.stage.innerHTML,/5\s?341,50\s₽/);
+  assert.match(a.stage.innerHTML,/60\sEUR/);
+  assert.doesNotMatch(a.stage.innerHTML,/data-act="exchange"/);
+});
+
+test('group setting requires admin, zero debt and no drafts, confirmation keeps the historical currency',async()=>{
+  const a=await open({me:1,focus:null});
+  await a.click('tab:balance');
+  assert.doesNotMatch(a.stage.innerHTML,/data-act="groupCurrency"/);
+  a.state.canSetCurrency=true;
+  await a.sync();
+  assert.match(a.stage.innerHTML,/закройте долги и черновики/);
+  a.state.drafts=[];
+  await a.sync();
+  assert.doesNotMatch(a.stage.innerHTML,/data-act="groupCurrency"/);
+  a.state.debts=[];a.state.version++;
+  a.state.history=[
+    {...eur,id:10,amount:534150,originalTotal:6000,payer:1,payment:false,title:'Ужин',date:when,shares:{1:267075,2:267075}},
+    {id:11,amount:267075,currency:'RUB',groupCurrency:'RUB',payer:2,payment:true,date:when,shares:{1:267075}},
+  ];
+  await a.sync();
+  await a.click('groupCurrency');
+  await a.click('chooseCurrency:JPY');
+  assert.match(a.stage.innerHTML,/Валюта прошлых операций сохранится/);
+  assert.ok(!a.calls.some(c=>c.data.action==='setCurrency'));
+  a.reply=body=>{if (body.action==='setCurrency') a.state.groupCurrency=body.currency};
+  await a.click('confirm');
+  assert.deepEqual(a.calls.at(-1).data,{action:'setCurrency',currency:'JPY'});
+  assert.match(a.stage.innerHTML,/0\sJPY/);
+  await a.click('tab:history');
+  assert.match(a.stage.innerHTML,/2\s?670,75\s₽/);
+  await a.click('detail:10');
+  assert.match(a.stage.innerHTML,/5\s?341,50\s₽/);
+  assert.match(a.stage.innerHTML,/60\sEUR/);
+  assert.match(a.stage.innerHTML,/Часовой источник/);
+  await a.click('back');
+  await a.click('detail:11');
+  assert.match(a.stage.innerHTML,/2\s?670,75\s₽/);
+});
+
+test('stale preview responses cannot overwrite a different amount, currency or group', async()=>{
+  const a=await open({me:1,focus:null});
+  await a.click('expense');
+  a.input('amount','10');
+  await a.click('choose');
+  await a.click('chooseCurrency:EUR');
+  let release;
+  a.reply=()=>new Promise(resolve=>{release=resolve});
+  await a.tick();
+  const signal=a.calls.at(-1).signal;
+  a.input('amount','60');
+  assert.ok(signal.aborted);
+  a.reply=()=>quote(a);
+  await a.tick();
+  release(quote(a,{...eur,convertedTotal:89025}));
+  await flush();
+  assert.match(a.preview.innerHTML,/5\s?341,50\s₽/);
+  await a.click('choose');
+  await a.click('chooseCurrency:USD');
+  a.reply=()=>json({me:1,groupKey:otherKey,...eur,currency:'USD'});
+  await a.tick();
+  assert.doesNotMatch(a.stage.innerHTML,/Ужин|Паша|friends|data-act="back"/);
+  assert.match(a.stage.innerHTML,/подтвердить доступ/);
+});
+
+test('a concurrent group currency change keeps the original entry and asks the payer to verify it',async()=>{
+  const a=await open({me:1,focus:null});
+  await a.click('expense');
+  a.input('amount','10,50');
+  a.input('title','Театр');
+  await a.click('person:2');
+  a.state.groupCurrency='EUR';
+  a.reply=body=>body.action==='expense'?{ok:false,status:409,json:async()=>({error:'Изменено'})}:undefined;
+  await a.submit();
+  assert.match(a.stage.innerHTML,/value="Театр"/);
+  assert.match(a.stage.innerHTML,/value="10,50"/);
+  assert.match(a.status.textContent,/Валюта расчётов теперь EUR/);
+  assert.equal(a.calls.filter(c=>c.data.action==='expense').length,1);
+  a.reply=()=>undefined;
+  await a.submit();
+  assert.equal(a.calls.at(-1).data.currency,'RUB');
+  assert.equal(a.calls.at(-1).data.groupCurrency,'EUR');
+  assert.equal(a.calls.at(-1).data.total,1050);
+});
+
+test('a missing rate never previews a refund in the wrong currency and reopens the existing draft',async()=>{
+  const a=await open({me:1,focus:null});
+  await a.click('expense');
+  a.input('amount','60');
+  a.input('title','Ужин');
+  await a.click('person:2');
+  await a.click('choose');
+  await a.click('chooseCurrency:EUR');
+  a.reply=body=>body.action==='quote'?{ok:false,status:400,json:async()=>({error:'Нет курса'})}:undefined;
+  await a.tick();
+  assert.match(a.preview.textContent,/Нет курса/);
+  assert.doesNotMatch(a.split.textContent,/Вам вернут/);
+  Object.assign(a.draft,{currency:'EUR',groupCurrency:'RUB',total:6000,pendingCurrency:true,requestedCurrency:'EUR',
+    occurredAt:when,title:'Ужин',expense:true,items:[],photo:false});
+  a.state.focus=8;
+  await a.submit();
+  assert.match(a.stage.innerHTML,/Валюта операции · EUR/);
+  await a.click('back');
+  assert.doesNotMatch(a.stage.innerHTML,/data-act="review"/);
+  await a.click('exchange');
+  a.reply=()=>quote(a);
+  await a.tick();
+  assert.deepEqual(a.calls.at(-1).data,{action:'quote',currency:'EUR',id:8,total:6000,occurredAt:when});
 });

@@ -1,10 +1,11 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 from telegram.error import BadRequest, TelegramError
 
 from receiptbot.bot import Bot, Draft, build_app, money, parse_amount
+from receiptbot.fx import NoRate
 from receiptbot.ledger import Ledger
 from receiptbot.types import Item, Receipt
 
@@ -14,7 +15,7 @@ RECEIPT = Receipt([Item("Чай", 9050), Item("Кофе", 12500)], 21550)
 
 def callback(markup, prefix):
     return next(b.callback_data for row in markup.inline_keyboard for b in row
-                if b.callback_data.startswith(prefix + ":"))
+                if b.callback_data and b.callback_data.startswith(prefix + ":"))
 
 
 def mentions(call):
@@ -226,42 +227,111 @@ class TestBot(unittest.IsolatedAsyncioTestCase):
         return self.msg.reply_text.call_args
 
     async def test_expense_payer_can_exclude_self_and_assign_others(self):
-        response = await self.expense()
+        await self.expense()
         draft = self.bot.drafts[-10, 7]
+        self.assertTrue(draft.pending_currency)
+        await self.press("participate:0:0", 2)
+        await self.press("person:0:2", 1)
+        await self.press("review:0:0", 1)
+        self.assertFalse(draft.reviewing)
+        self.assertEqual(draft.people, {1})
+        await self.press("currency:0:RUB", 2)
+        self.assertTrue(draft.pending_currency)
+        pick = await self.press("currency:0:RUB", 1)
+        self.assertFalse(draft.pending_currency)
+        self.assertEqual(draft.currency, "RUB")
+        response = pick.edit_message_text.call_args
         self.assertEqual(draft.people, {1})
         self.assertNotIn("чек", response.args[0].lower())
         self.assertNotIn("/item", response.args[0])
         buttons = response.kwargs["reply_markup"].inline_keyboard
         self.assertFalse(any(b.callback_data.startswith(("review:", "item:", "mode:"))
                              for row in buttons for b in row))
-        await self.press("review:0:0", 1)
-        await self.press("person:0:3", 2)
+        await self.press("review:1:0", 1)
+        await self.press("person:1:3", 2)
         self.assertFalse(draft.reviewing)
         self.assertEqual(draft.people, {1})
-        await self.press("person:0:1", 1)
-        await self.press("person:1:2", 1)
-        await self.press("person:2:3", 1)
-        await self.press("review:3:0", 1)
+        await self.press("person:1:1", 1)
+        await self.press("person:2:2", 1)
+        await self.press("person:3:3", 1)
+        await self.press("review:4:0", 1)
         self.assertEqual(draft.shares(), {2: 62501, 3: 62500})
-        await self.press("save:4:0", 1)
-        await self.press("save:4:0", 1)
+        await self.press("save:5:0", 1)
+        await self.press("save:5:0", 1)
         self.assertEqual(self.db.debts(-10), [(2, 1, 62501), (3, 1, 62500)])
         self.assertEqual(self.db.version(-10), 1)
 
     async def test_expense_idempotence_and_two_identical_trips(self):
         for message_id, expected in ((15, 5000), (15, 5000), (16, 10000)):
             await self.expense(message_id, "100 Такси")
-            await self.press("participate:0:0", 2)
-            await self.press("review:1:0", 1)
-            await self.press("save:2:0", 1)
+            await self.press("currency:0:RUB", 1)
+            await self.press("participate:1:0", 2)
+            await self.press("review:2:0", 1)
+            await self.press("save:3:0", 1)
             self.assertEqual(self.db.debts(-10), [(2, 1, expected)])
         self.assertTrue(self.db.record(-10, "receipt", 2, {1: 3000}))
         self.assertEqual(self.db.debts(-10), [(2, 1, 7000)])
 
+    async def test_failed_currency_selection_preserves_the_original_keyboard_and_draft(self):
+        response = await self.expense(args="75 Поездка")
+        draft = self.bot.drafts[-10, 7]
+        self.assertIn("Поездка · 75,00\n", response.args[0])
+        self.assertNotIn("75,00 ₽", response.args[0])
+        self.assertIn("₽ RUB", response.args[0])
+        self.assertTrue(draft.pending_currency)
+        with patch("receiptbot.fx.get_quote", side_effect=NoRate("Нет курса. Повторите позже.")) as rates:
+            for value in ("currency:0:BTC", "currency:0:AAA", "currency:0:0", "currency:0:USD:1"):
+                await self.press(value, 1)
+            rates.assert_not_awaited()
+            error = await self.press("currency:0:EUR", 1)
+            rates.assert_awaited_once()
+            self.assertTrue(error.answer.await_args.kwargs["show_alert"])
+            self.assertIn("Нет курса", error.answer.await_args.args[0])
+            error.edit_message_text.assert_not_awaited()
+        self.assertTrue(draft.pending_currency)
+        self.assertIsNone(draft.quote)
+        self.assertEqual(draft.revision, 0)
+        self.assertEqual(draft.total, 7500)
+        self.assertEqual(self.db.debts(-10), [])
+        await self.press("currency:0:RUB", 1)
+        await self.press("currency:0:EUR", 1)  # Delayed duplicate.
+        await self.press("currency:1:EUR", 1)  # Forged on the latest revision.
+        self.assertFalse(draft.pending_currency)
+        self.assertEqual(draft.currency, "RUB")
+        self.assertEqual(draft.quote.currency, "RUB")
+
+    async def test_three_digits_remain_exact_and_reject_a_two_digit_currency(self):
+        self.db.set_currency(-10, "KWD")
+        response = await self.expense(args="2,345 Проезд")
+        self.assertIn("2,345", response.args[0])
+        error = await self.press("currency:0:RUB", 1)
+        self.assertIn("2 знаков", error.answer.await_args.args[0])
+        draft = self.bot.drafts[-10, 7]
+        self.assertTrue(draft.pending_currency)
+        picked = await self.press("currency:0:KWD", 1)
+        self.assertIn("2,345 KWD", picked.edit_message_text.await_args.args[0])
+        draft.correct("total", ["2,355"])
+        self.assertEqual(draft.total, 2355)
+
+    async def test_pending_expense_can_be_corrected_before_choosing_currency(self):
+        self.db.set_currency(-10, "JPY")
+        await self.expense(args="22,30 Чай")
+        draft = self.bot.drafts[-10, 7]
+        await self.press("currency:0:JPY", 1)
+        self.assertTrue(draft.pending_currency)
+        draft.correct("total", ["22"])
+        decision = await self.press("currency:1:JPY", 1)
+        self.assertFalse(draft.pending_currency)
+        self.assertIn("22 JPY", decision.edit_message_text.await_args.args[0])
+        with self.assertRaisesRegex(ValueError, "целую"):
+            draft.correct("total", ["22,50"])
+        self.assertEqual(draft.total, 22)
+
     async def test_expense_correction_stale_vote_and_cancellation(self):
         await self.expense()
         draft = self.bot.drafts[-10, 7]
-        await self.press("participate:0:0", 2)
+        await self.press("currency:0:RUB", 1)
+        await self.press("participate:1:0", 2)
         self.update.effective_user.id = 1
         self.msg.reply_to_message = self.status
         self.msg.text, self.ctx.args = "/item + 30 Чай", ["+", "30", "Чай"]
@@ -276,11 +346,11 @@ class TestBot(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("распознано", text)
         self.assertEqual(mentions(self.status.edit_text.call_args),
                          [("tg://user?id=1", "Лена")] * 2)
-        await self.press("participate:0:0", 2)
+        await self.press("participate:1:0", 2)
         self.assertEqual(draft.people, {1})
-        await self.press("cancel:2:0", 2)
+        await self.press("cancel:3:0", 2)
         self.assertIn((-10, 7), self.bot.drafts)
-        await self.press("cancel:2:0", 1)
+        await self.press("cancel:3:0", 1)
         self.assertFalse(self.bot.drafts)
         self.assertEqual(self.db.version(-10), 0)
 
@@ -312,19 +382,20 @@ class TestBot(unittest.IsolatedAsyncioTestCase):
         self.bot.scanner.scan.assert_called_once_with(b"receipt")
         self.assertIn("Кофе", self.status.edit_text.call_args.args[0])
         self.assertEqual(self.db.debts(-10), [])
+        await self.press("currency:0:RUB", 1)
 
         self.msg.text = "/total 300"
         self.msg.reply_to_message = self.status
         self.ctx.args = ["300"]
         await self.bot.command(self.update, self.ctx)
-        await self.press("person:1:2", 1)
-        await self.press("save:2:0", 2)  # Only payer may commit.
-        await self.press("save:1:0", 1)  # Stale version.
+        await self.press("person:2:2", 1)
+        await self.press("save:3:0", 2)  # Only payer may commit.
+        await self.press("save:2:0", 1)  # Stale version.
         self.assertEqual(self.db.debts(-10), [])
-        await self.press("save:2:0", 1)
-        self.assertEqual(self.db.debts(-10), [])
-        await self.press("review:2:0", 1)
         await self.press("save:3:0", 1)
+        self.assertEqual(self.db.debts(-10), [])
+        await self.press("review:3:0", 1)
+        await self.press("save:4:0", 1)
         self.assertEqual(self.db.debts(-10), [(2, 1, 15000)])
         self.assertNotIn((-10, 7), self.bot.drafts)
 
@@ -349,7 +420,8 @@ class TestBot(unittest.IsolatedAsyncioTestCase):
         self.msg.caption = "/check@Bot"
         await self.bot.photo(self.update, self.ctx)
         draft = self.bot.drafts[-10, 7]
-        original = self.status.edit_text.await_args.kwargs["reply_markup"]
+        pick = await self.press("currency:0:RUB", 1)
+        original = pick.edit_message_text.await_args.kwargs["reply_markup"]
         first = callback(original, "item")
         # All three participants have the original keyboard, including two new members.
         await self.press(first, 4)
@@ -357,26 +429,26 @@ class TestBot(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(draft.shares(), {1: 0, 4: 4525, 5: 4525})
         await self.press(first, 5)
         self.assertEqual(draft.shares(), {1: 0, 4: 9050})
-        await self.press("review:3:0", 1)
+        await self.press("review:4:0", 1)
         self.assertFalse(draft.reviewing)
-        await self.press("item:0:1", 1)
-        await self.press("review:4:0", 4)
+        await self.press("item:1:1", 1)
+        await self.press("review:5:0", 4)
         self.assertFalse(draft.reviewing)
-        query = await self.press("review:4:0", 1)
+        query = await self.press("review:5:0", 1)
         self.assertIn("Участник 4 → Лена · 90,50", query.edit_message_text.await_args.args[0])
         self.assertTrue(draft.reviewing)
         await self.press(first, 5)
-        await self.press("item:1:0", 5)
-        await self.press("save:5:0", 4)
+        await self.press("item:2:0", 5)
+        await self.press("save:6:0", 4)
         self.assertEqual(self.db.debts(-10), [])
-        await self.press("reopen:5:0", 1)
-        await self.press("save:5:0", 1)
+        await self.press("reopen:6:0", 1)
+        await self.press("save:6:0", 1)
         await self.press(first, 5)
         self.assertEqual(draft.shares(), {1: 12500, 4: 9050})
-        await self.press("item:2:0", 5)
-        await self.press("review:7:0", 1)
-        await self.press("save:8:0", 1)
-        await self.press("save:8:0", 1)
+        await self.press("item:3:0", 5)
+        await self.press("review:8:0", 1)
+        await self.press("save:9:0", 1)
+        await self.press("save:9:0", 1)
         self.assertEqual(self.db.debts(-10), [(4, 1, 4525), (5, 1, 4525)])
         self.assertEqual(self.db.version(-10), 1)
 
@@ -384,16 +456,17 @@ class TestBot(unittest.IsolatedAsyncioTestCase):
         self.msg.caption = "/check"
         await self.bot.photo(self.update, self.ctx)
         draft = self.bot.drafts[-10, 7]
-        await self.press("item:0:1", 2)
+        await self.press("currency:0:RUB", 1)
+        await self.press("item:1:1", 2)
         draft.correct("item", ["1", "100", "Другой", "чай"])
         self.assertFalse(draft.by_item)
         draft.correct("total", ["225"])
         self.assertTrue(draft.by_item)
-        await self.press("item:0:0", 4)
-        await self.press("item:2:999", 4)
+        await self.press("item:1:0", 4)
+        await self.press("item:3:999", 4)
         self.assertNotIn(4, self.db.members(-10))
         self.assertEqual(draft.claims, {})
-        await self.press("item:2:0", 4)
+        await self.press("item:3:0", 4)
         self.assertEqual(draft.shares(), {1: 0, 4: 10000})
 
     async def test_one_explicit_publication_from_private_draft(self):
@@ -426,6 +499,8 @@ class TestBot(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("/stats", text)
         group = self.bot.drafts[-10, 55]
         self.assertTrue(group.by_item)
+        self.assertTrue(group.pending_currency)
+        self.assertEqual(group.occurred_at, draft.occurred_at)
         self.assertEqual(group.token, draft.token)
         self.assertEqual(self.db.members(1), {})
         self.assertEqual(self.db.version(-10), 0)
@@ -455,12 +530,13 @@ class TestBot(unittest.IsolatedAsyncioTestCase):
         await self.bot.photo(self.update, self.ctx)
         draft = self.bot.drafts[-10, 7]
         self.assertFalse(draft.by_item)
-        await self.press("item:0:0", 4)
+        await self.press("currency:0:RUB", 1)
+        await self.press("item:1:0", 4)
         self.assertNotIn(4, self.db.members(-10))
-        await self.press("participate:0:0", 4)
+        await self.press("participate:1:0", 4)
         self.assertEqual(draft.shares(), {1: 4500, 4: 4500})
         self.assertFalse(draft.claims)
-        await self.press("participate:0:0", 4)
+        await self.press("participate:1:0", 4)
         self.assertEqual(draft.shares(), {1: 9000})
 
     async def test_private_ocr_only_feedback_and_edits(self):

@@ -1,12 +1,15 @@
-"""One ledger per Telegram chat. All amounts are integer kopecks."""
+"""One ledger per Telegram chat. Shares are integer minor units of the group's currency."""
 
 import sqlite3
+from decimal import Decimal
 from pathlib import Path
 from time import time
 
+from .currency import Quote, require_currency
+
 
 def split(amount: int, people: set[int] | frozenset[int]) -> dict[int, int]:
-    """Assign the remainder deterministically without losing any kopecks."""
+    """Assign the remainder deterministically without losing any minor units."""
     if type(amount) is not int or amount <= 0 or not people:
         raise ValueError("Нужны положительная сумма и участники.")
     base, remainder = divmod(amount, len(people))
@@ -34,6 +37,15 @@ class Ledger:
             CREATE TABLE IF NOT EXISTS event_titles (
                 event INTEGER PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE,
                 title TEXT NOT NULL CHECK(length(title) BETWEEN 1 AND 80)
+            );
+            CREATE TABLE IF NOT EXISTS group_currencies (
+                chat INTEGER PRIMARY KEY, currency TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS event_fx (
+                event INTEGER PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE,
+                original_total INTEGER NOT NULL CHECK(original_total > 0),
+                currency TEXT NOT NULL, group_currency TEXT NOT NULL, rate TEXT NOT NULL,
+                occurred_at INTEGER NOT NULL, rate_at INTEGER NOT NULL, source TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS reminders (chat INTEGER PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS ocr_stats (
@@ -151,14 +163,33 @@ class Ledger:
     def members(self, chat: int) -> dict[int, str]:
         return dict(self.db.execute("SELECT user,name FROM members WHERE chat=? ORDER BY user", (chat,)))
 
+    def currency(self, chat: int) -> str:
+        row = self.db.execute("SELECT currency FROM group_currencies WHERE chat=?", (chat,)).fetchone()
+        return require_currency(row[0]) if row else "RUB"
+
+    def set_currency(self, chat: int, code: str):
+        require_currency(code)
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if self.currency(chat) == code:
+                return
+            if self.debts(chat):
+                raise ValueError("Сначала закройте все долги группы.")
+            self.db.execute("INSERT INTO group_currencies VALUES(?,?) ON CONFLICT(chat) "
+                            "DO UPDATE SET currency=excluded.currency", (chat, code))
+
     def record(self, chat: int, token: str, payer: int, shares: dict[int, int], *,
-               bill=None, title: str | None = None) -> bool:
+               bill=None, title: str | None = None, quote: Quote | None = None,
+               original_total: int | None = None) -> bool:
         """Atomically record an expense once, using a stable receipt token."""
         if title is not None and (not isinstance(title, str) or not title.strip() or len(title) > 80):
             raise ValueError("Укажите название расхода до 80 символов.")
         if (not shares or any(type(v) is not int or v < 0 for v in shares.values())
-                or sum(shares.values()) <= 0 or not set(shares) <= self.members(chat).keys()):
+                or not set(shares) <= self.members(chat).keys()):
             raise ValueError("Некорректные доли или участники.")
+        total = sum(shares.values())
+        if not 0 < total < 2**53:  # The Mini App receives integer JSON numbers.
+            raise ValueError("Проверьте итог в валюте группы.")
         with self.db:
             event = self.db.execute(
                 "INSERT INTO events(chat,token,payer) VALUES(?,?,?) "
@@ -166,9 +197,28 @@ class Ledger:
             )
             if not event.rowcount:
                 return False
+            # The INSERT already holds the writer lock. Check the currency under that lock.
+            code = self.currency(chat)
+            if quote is None:
+                now = int(time())
+                quote = Quote(code, code, Decimal(1), now, now, "")
+                if original_total is None:
+                    original_total = total
+            if quote.group_currency != code:
+                raise ValueError("Валюта группы изменилась. Обновите расчёт.")
+            if (type(original_total) is not int or not 0 < original_total < 2**53
+                    or quote.convert(original_total) != total):
+                raise ValueError("Сумма долей не совпадает с итогом после пересчёта.")
+            self.db.execute("INSERT INTO event_fx VALUES(?,?,?,?,?,?,?,?)", (
+                event.lastrowid, original_total, quote.currency, code, str(quote.rate),
+                quote.occurred_at, quote.rate_at, quote.source
+            ))
             self.db.executemany("INSERT INTO shares VALUES(?,?,?)", (
                 (event.lastrowid, user, amount) for user, amount in shares.items()
             ))
+            # A full repayment must also fit in a single, exactly representable operation.
+            if any(debt >= 2**53 for _, _, debt in self.debts(chat)):
+                raise ValueError("Сумма долга превышает допустимый предел.")
             if title is not None:
                 self.db.execute("INSERT INTO event_titles VALUES(?,?)", (event.lastrowid, title))
             if bill:
@@ -179,7 +229,7 @@ class Ledger:
         return True
 
     def recent_events(self, chat: int) -> list[dict]:
-        """Return at most 100 complete events. Only totals and shares exist for old records."""
+        """Return up to 100 events. Pre-currency records always represent rubles."""
         rows = self.db.execute("""
             WITH recent AS (
                 SELECT id, payer, CAST(strftime('%s', created) AS INTEGER) AS ts,
@@ -187,19 +237,27 @@ class Ledger:
                        token LIKE 'expense:%' OR token LIKE 'mini:expense:%' AS expense
                 FROM events WHERE chat=? ORDER BY id DESC LIMIT 100
             )
-            SELECT id, ts, payer, payment, expense, title, user, amount
+            SELECT id, ts, payer, payment, expense, title, user, amount, original_total,
+                   currency, group_currency, rate, occurred_at, rate_at, source
             FROM recent JOIN shares ON shares.event=id
             LEFT JOIN event_titles ON event_titles.event=id
+            LEFT JOIN event_fx ON event_fx.event=id
             ORDER BY id DESC, user
         """, (chat,))
         events = {}
-        for event_id, ts, payer, paid, expense, title, user, amount in rows:
+        for event_id, ts, payer, paid, expense, title, user, amount, original, *fx in rows:
             if event_id not in events:
                 label = "Возврат долга" if paid else title or ("Расход" if expense else "Чек")
+                currency, group, rate, occurred, quoted, source = fx
+                quote = (Quote(currency, group, Decimal(rate), occurred, quoted, source) if original is not None
+                         else Quote("RUB", "RUB", Decimal(1), ts, ts, ""))
                 events[event_id] = dict(id=event_id, date=ts, payer=payer, title=label,
-                                        amount=0, shares={}, payment=bool(paid))
+                                        amount=0, shares={}, payment=bool(paid),
+                                        originalTotal=original or 0, **quote.as_dict())
             events[event_id]["shares"][user] = amount
             events[event_id]["amount"] += amount
+            if original is None:
+                events[event_id]["originalTotal"] += amount
         return list(events.values())
 
     def debts(self, chat: int) -> list[tuple[int, int, int]]:
@@ -207,9 +265,10 @@ class Ledger:
         rows = self.db.execute("""
             SELECT min(user,payer) AS lo, max(user,payer) AS hi,
                    sum(CASE WHEN user<payer THEN amount ELSE -amount END) AS net
-            FROM shares JOIN events ON event=id WHERE chat=? AND user!=payer
+            FROM shares JOIN events ON shares.event=id LEFT JOIN event_fx ON event_fx.event=id
+            WHERE chat=? AND user!=payer AND coalesce(group_currency, 'RUB')=?
             GROUP BY lo,hi HAVING net!=0 ORDER BY lo,hi
-        """, (chat,))
+        """, (chat, self.currency(chat)))
         return [(lo, hi, n) if n > 0 else (hi, lo, -n) for lo, hi, n in rows]
 
     def version(self, chat: int) -> int:

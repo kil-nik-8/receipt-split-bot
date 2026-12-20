@@ -8,9 +8,9 @@ import re
 from collections import Counter, defaultdict
 from contextlib import suppress
 from dataclasses import dataclass, field
-from datetime import time
+from datetime import datetime, time
 from functools import partial
-from time import monotonic
+from time import monotonic, time as timestamp
 from zoneinfo import ZoneInfo
 
 from telegram import ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
@@ -18,6 +18,8 @@ from telegram.error import InvalidToken, TelegramError
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, Defaults, MessageHandler, filters
 
 from .amounts import parse_amount, parse_expense
+from .currency import Quote
+from .fx import check_total, debt_shares, prepare_currency, select_currency
 from .ledger import Ledger, split
 from .mentions import compose, mention, send_text
 from .replies import (
@@ -25,14 +27,18 @@ from .replies import (
     topic_id, track_bill,
 )
 from .types import Item, Receipt, money
-from .voting import EDIT_EXAMPLES, PAGE, RESULT_PAGE, button, item_line, portions, preview, summary, tally
+from .voting import (
+    EDIT_EXAMPLES, PAGE, RESULT_PAGE, button, currency_choices, item_line, portions, preview, summary, tally,
+)
 
 ROSTER_NOTICE = ("Для списка участников я запоминаю только имя и Telegram ID автора, "
                  "когда получаю обычное сообщение в группе. Переписку не сохраняю.")
 HELP = """Как разделить расходы в группе
 
-/expense — ответьте боту суммой и назначением или напишите сразу /expense 1200 Такси. Автор команды оплатил расход. Отметьте участников кнопками.
+/expense — ответьте боту суммой и назначением или напишите сразу /expense 1200 Такси. Автор команды оплатил расход.
 /check — отправить фото чека в ответ. Каждый отмечает свои блюда. Общее блюдо делится между теми, кто его выбрал.
+
+Перед голосованием плательщик выбирает валюту покупки. Для другой валюты или даты откройте расход в Collector. Долги считаются по курсу на момент покупки в валюте группы.
 
 Плательщик нажимает «Подвести итог» и проверяет суммы. Долги изменятся только после подтверждения.
 
@@ -55,6 +61,13 @@ RATINGS = ("Всё верно", "Ошибка в позициях", "Ошибк�
 
 def display_name(user):
     return " ".join(user.full_name.split())[:24] or str(user.id)
+
+
+def message_time(message):
+    sent = getattr(message, "date", None)
+    now = int(timestamp())
+    # Telegram may be just ahead of our clock. Never fetch a future quote.
+    return min(now, int(sent.timestamp())) if isinstance(sent, datetime) else now
 
 
 @dataclass
@@ -80,6 +93,12 @@ class Draft:
     app_url: str | None = None
     photo_file_id: str | None = field(default=None, repr=False)
     photo_data: bytes | None = field(default=None, repr=False)
+    currency: str = "RUB"
+    group_currency: str = "RUB"
+    occurred_at: int = field(default_factory=lambda: int(timestamp()))
+    quote: Quote | None = None
+    pending_currency: bool = False
+    requested_currency: str | None = None
 
     def __post_init__(self):
         self.items = list(self.receipt.items)
@@ -110,7 +129,7 @@ class Draft:
     def page_count(self):
         if self.reviewing:
             size = RESULT_PAGE
-            count = sum(u != self.owner and amount > 0 for u, amount in self.shares().items())
+            count = sum(u != self.owner and amount > 0 for u, amount in debt_shares(self).items())
         else:
             size, count = PAGE, len(self.options if self.by_item else self.items)
         return max(1, (count + size - 1) // size)
@@ -126,15 +145,23 @@ class Draft:
         return any(u != self.owner and n > 0 for u, n in shares.items())
 
     def validated_shares(self):
+        if self.pending_currency:
+            raise ValueError("Сначала плательщик должен выбрать валюту.")
+        if self.currency != self.group_currency and not self.quote:
+            raise ValueError("Нет курса для расчёта. Выбери валюту ещё раз.")
         if not self.total or (not self.by_item and not self.people):
             raise ValueError("Укажи сумму и участников.")
         if self.unclaimed:
             raise ValueError("Сначала отметьте все платные позиции.")
         shares = self.shares()
-        if self.expense_name and not self.has_transfer(shares):
-            raise ValueError("Выбери, кто должен вернуть деньги плательщику.")
         if sum(shares.values()) != self.total:
             raise ValueError("Сумма долей не совпадает с итогом.")
+        converted = debt_shares(self)
+        total = self.quote.convert(self.total) if self.quote else self.total
+        if not total or sum(converted.values()) != total:
+            raise ValueError("Проверь сумму в валюте группы.")
+        if self.expense_name and not self.has_transfer(converted):
+            raise ValueError("Выбери, кто должен вернуть деньги плательщику.")
         return shares
 
     def correct(self, command: str, args: list[str]):
@@ -145,16 +172,18 @@ class Draft:
         if self.expense_name and (command != "total" or len(args) != 1):
             raise ValueError("У расхода нет позиций. Чтобы изменить сумму, ответь /total 1200,50.")
         if command == "total" and len(args) == 1:
-            total = parse_amount(args[0])
+            total = parse_amount(args[0], self.currency)
             if not total:
                 raise ValueError("Итог должен быть больше нуля.")
+            if self.quote:
+                check_total(self.quote, total)
             self.total = total
         elif command == "item" and len(args) >= 2:
             index, price, *words = args
             if (price.isdigit() and words
-                    and re.fullmatch(r"[0-9]{3}([.,][0-9]{1,2})?", words[0])):
+                    and re.fullmatch(r"[0-9]{3}([.,][0-9]{1,3})?", words[0])):
                 raise ValueError("Укажи сумму без пробелов, например /item + 1000 Рис.")
-            amount = parse_amount(price)
+            amount = parse_amount(price, self.currency)
             name = " ".join(words)[:80]
             if index == "+" and name and amount:
                 self.items.append(Item(name, amount))
@@ -192,6 +221,8 @@ class Draft:
         self.revision += 1
 
     def click(self, action: str, arg: int, user: int, names: dict[int, str]):
+        if self.pending_currency:
+            raise ValueError("Сначала плательщик должен выбрать валюту.")
         if action == "page" and 0 <= arg < self.page_count:
             self.page = arg
         elif action == "reopen" and self.reviewing and user == self.owner:
@@ -247,7 +278,7 @@ class Draft:
             delta = self.subtotal - self.total
             if delta:
                 direction = "больше" if delta > 0 else "меньше"
-                lines.append(f"⚠ Сумма позиций {direction} итога ({source}) на {money(abs(delta))}.")
+                lines.append(f"⚠ Сумма позиций {direction} итога ({source}) на {money(abs(delta), self.currency)}.")
                 lines.append(self.gap_hint(delta))
             elif self.private:
                 lines.append(f"Сумма позиций совпадает с итогом ({source}).")
@@ -293,7 +324,7 @@ class Draft:
         else:
             lines.append(f"\nОценка · {RATINGS[self.rating]}. Посмотреть все — /stats")
         if self.shared_to:
-            lines.append(f"\nГолосование отправлено в «{self.shared_to}». Правки доступны в группе.")
+            lines.append(f"\nЧек отправлен в «{self.shared_to}». Выбор валюты и правки доступны в группе.")
         elif self.share_enabled:
             if self.can_assign:
                 keyboard.insert(0, [button("Разделить с друзьями", f"groups:{self.revision}:0")])
@@ -304,7 +335,7 @@ class Draft:
 
     def preview(self, names: dict[int, str]):
         text, keyboard = preview(self, names)
-        if self.app_url and not self.private:
+        if self.app_url and not self.private and not self.pending_currency:
             label = "Открыть расход в Collector" if self.expense_name else "Открыть и разделить чек"
             keyboard = InlineKeyboardMarkup([[InlineKeyboardButton(label, url=self.app_url)],
                                              *keyboard.inline_keyboard])
@@ -344,7 +375,8 @@ class Bot:
 
     def balance_messages(self, chat: int, prefix: str = "") -> list[str]:
         names = self.names(chat)
-        lines = [compose(mention(d, names), " → ", mention(c, names), "  ", money(n))
+        currency = self.ledger.currency(chat)
+        lines = [compose(mention(d, names), " → ", mention(c, names), "  ", money(n, currency))
                  for d, c, n in self.ledger.debts(chat)] or ["Долгов нет."]
         if prefix:
             lines[0] = compose(prefix, "\n", lines[0])
@@ -409,6 +441,9 @@ class Bot:
             self.ledger.join(chat, user.id, display_name(user))
         token = hashlib.sha256(receipt.receipt_id.encode() if receipt.receipt_id else data).hexdigest()
         draft = Draft(user.id, token, receipt, private=private, share_enabled=private and self.group_sharing)
+        draft.occurred_at = message_time(msg)
+        if not private:
+            prepare_currency(draft, self.ledger.currency(chat), draft.occurred_at)
         if self.mini and self.mini.enabled(chat) and not private:
             self.mini.attach(draft, chat)
             draft.photo_file_id = media.file_id
@@ -438,11 +473,14 @@ class Bot:
         if (not self.accept(update) or msg.sender_chat or not reply or not reply.from_user
                 or reply.from_user.id != context.bot.id or msg.text.lstrip().startswith("/")):
             return
-        if not self.ledger.accepts_expense_reply(context.bot.id, chat, topic_id(msg) or 0, user.id,
-                                                reply.message_id):
-            return
-        track = partial(track_bill, self.ledger, context.bot, chat, msg, user.id, "expense")
-        await self.expense(msg, user, msg.text.split(), track, from_reply=True)
+        # A concurrent Mini App settings change must not change currency between
+        # rendering a new prompt and registering it in self.drafts.
+        async with self.changes:
+            if not self.accept(update) or not self.ledger.accepts_expense_reply(
+                    context.bot.id, chat, topic_id(msg) or 0, user.id, reply.message_id):
+                return
+            track = partial(track_bill, self.ledger, context.bot, chat, msg, user.id, "expense")
+            await self.expense(msg, user, msg.text.split(), track, from_reply=True)
 
     async def expense(self, msg, user, args, track, *, from_reply=False):
         error = None
@@ -458,7 +496,7 @@ class Bot:
             await self.ask_expense(msg, user, track)
             return
         try:
-            amount, name = parse_expense(args, for_reply=True)
+            amount, name, scale = parse_expense(args, for_reply=True)
         except ValueError as exc:
             await self.ask_expense(msg, user, track, error=str(exc))
             return
@@ -467,6 +505,7 @@ class Bot:
         token = f"expense:{msg.message_id}"
         draft = Draft(user.id, token, Receipt([], amount), expense_name=name,
                       expense_reply_id=msg.message_id if from_reply else None)
+        prepare_currency(draft, self.ledger.currency(chat), message_time(msg), input_currency=scale)
         if self.mini and self.mini.enabled(chat):
             self.mini.attach(draft, chat)
         self.ledger.join(chat, user.id, display_name(user))
@@ -528,7 +567,8 @@ class Bot:
         elif command == "paid":
             version = self.ledger.version(chat)
             names = self.names(chat)
-            rows = [[button(f"Получено от {names[d]} · {money(n)}", f"paid:{version}:{d}:{user.id}")]
+            currency = self.ledger.currency(chat)
+            rows = [[button(f"Получено от {names[d]} · {money(n, currency)}", f"paid:{version}:{d}:{user.id}")]
                     for d, c, n in self.ledger.debts(chat) if c == user.id]
             if rows:
                 await respond("Подтверди только полученный перевод целиком.",
@@ -594,8 +634,9 @@ class Bot:
         keyboard += [[self.connect_button(context)],
                      [button("Обновить список", f"groups:{draft.revision}:0"),
                       button("К чеку", f"back:{draft.revision}:0")]]
-        prompt = (f"Чек на {money(draft.total)}. Куда отправить голосование?\n"
-                  "Группа увидит позиции, суммы и имя плательщика. Фото останется в личке.\n"
+        prompt = (f"Чек на {money(draft.total).rsplit(' ', 1)[0]}. Куда отправить чек?\n"
+                  "Валюту можно будет выбрать в группе. Участники увидят позиции, суммы и имя плательщика. "
+                  "Фото останется в личке.\n"
                   "Если группы нет, подключи её и обнови список.")
         return money_text(prompt), InlineKeyboardMarkup(keyboard)
 
@@ -604,6 +645,7 @@ class Bot:
         if chat not in draft.destinations or chat not in self.allowed or chat >= 0:
             raise ValueError("Сначала выбери подключённую группу.")
         group = Draft(user.id, draft.token, Receipt(list(draft.items), draft.total))
+        prepare_currency(group, self.ledger.currency(chat), draft.occurred_at)
         if self.mini and self.mini.enabled(chat):
             self.mini.attach(group, chat)
         payer = display_name(user)
@@ -674,12 +716,15 @@ class Bot:
         if action == "save":
             if not draft.reviewing:
                 raise ValueError("Сначала подведи итог и проверь доли.")
-            shares = draft.validated_shares()
+            if draft.group_currency != self.ledger.currency(chat):
+                raise ValueError("Валюта группы изменилась. Создай расчёт заново.")
+            draft.validated_shares()
+            shares = debt_shares(draft)
             names = self.names(chat)
             if not draft.has_transfer(shares):
                 notice = compose(*summary(draft, names), sep="\n")
             elif self.ledger.record(chat, draft.token, user, shares, bill=(bot_id, message),
-                                    title=draft.expense_name):
+                                    title=draft.expense_name, quote=draft.quote, original_total=draft.total):
                 del self.drafts[key]
                 lines = [f"{kind} учтён", *summary(draft, names), "Все долги — /balance"]
                 return True, [money_text(compose(*lines[i:i + RESULT_PAGE], sep="\n"))
@@ -700,12 +745,12 @@ class Bot:
             return
         chat = update.effective_chat.id
         key = chat, query.message.message_id
-        fields = re.fullmatch(r"([a-z]+):([0-9]+):([0-9]+)(?::([0-9]+))?", query.data or "")
-        if not fields:
+        fields = re.fullmatch(r"([a-z]+):([0-9]+):([0-9]+|[A-Z]{3})(?::([0-9]+))?", query.data or "")
+        if not fields or (fields[1] != "currency" and not fields[3].isdigit()):
             await query.answer("Команда устарела.")
             return
         action, rev, value, recipient = fields.groups()
-        arg = int(value)
+        arg = value if action == "currency" else int(value)
         draft = self.drafts.get(key)
         if query.data == "expense:0:0" and not draft and update.effective_chat.type in ("group", "supergroup"):
             if not query.message.is_accessible:
@@ -783,7 +828,23 @@ class Bot:
             else:
                 await self.close_without_debt(query, context, key, draft, messages[0])
             return
-        if action == "refresh":
+        if action == "currency":
+            if user != draft.owner:
+                await query.answer("Валюту выбирает плательщик.")
+                return
+            if not draft.pending_currency or draft.reviewing or recipient or arg not in currency_choices(draft):
+                await query.answer("Кнопка устарела.")
+                return
+            try:
+                await select_currency(draft, arg)
+            except ValueError as exc:
+                await query.answer(str(exc)[:190], show_alert=True)
+                return
+            if self.drafts.get(key) is not draft or draft.expires <= monotonic() or chat not in self.allowed:
+                await query.answer("Черновик закрыт.")
+                return
+            text, keyboard = draft.preview(self.names(chat))
+        elif action == "refresh":
             # Keep current callbacks when the roster has not changed.
             text, keyboard = draft.preview(names)
             if query.message.text == text and query.message.reply_markup == keyboard:
@@ -801,7 +862,7 @@ class Bot:
                 if action == "item":
                     selected = user in draft.claims[arg]
                     notice = "Выбрано" if selected else "Выбор снят"
-                    notice += f" · твоя сумма {money(draft.shares().get(user, 0))}"
+                    notice += f" · твоя сумма {money(debt_shares(draft).get(user, 0), draft.group_currency)}"
                 else:
                     notice = "Ты участвуешь" if user in draft.people else "Ты больше не участвуешь"
             text, keyboard = draft.preview(names)

@@ -2,12 +2,13 @@
 import asyncio
 import hmac
 import json
+from decimal import Decimal
 from io import BytesIO
 from itertools import count
 from time import time
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 from urllib.parse import urlencode
 
 from aiohttp import test_utils
@@ -16,6 +17,8 @@ from telegram import Chat, ChatMemberLeft, ChatMemberMember, User
 from telegram.error import Forbidden, TelegramError
 
 from receiptbot.bot import Bot, Draft
+from receiptbot.currency import Quote
+from receiptbot.fx import NoRate, prepare_currency
 from receiptbot.ledger import Ledger
 from receiptbot.mini import Mini
 from receiptbot.types import Item, Receipt
@@ -247,7 +250,14 @@ class MiniWebTest(IsolatedAsyncioTestCase):
         forbidden = self.selected(user=FRIEND, chat=TRIP, launch=view)
         async with self.client.post("/photo", headers=forbidden, json={"id": 100}) as response:
             self.assertEqual(response.status, 403)
-        claim = dict(action="claim", id=100, revision=0, index=0, people=[FRIEND])
+        choose = dict(action="currency", id=100, revision=0, currency="RUB")
+        await self.api(choose, user=FRIEND, status=400)
+        await self.api(dict(action="claim", id=100, revision=0, index=0, people=[FRIEND]), status=400)
+        for chat in (TRIP, CHAT):
+            self.assertTrue(self.bot.drafts[chat, 100].pending_currency)
+            selected = await self.api(choose, chat=chat, launch=view)
+            self.assertFalse(selected["drafts"][0]["pendingCurrency"])
+        claim = dict(action="claim", id=100, revision=1, index=0, people=[FRIEND])
         await self.api(claim, chat=TRIP, launch=view, status=400)
         await self.api({**claim, "people": [GUEST]}, chat=TRIP, launch=view)
         self.assertEqual(self.bot.drafts[CHAT, 100].claims, {})
@@ -256,9 +266,9 @@ class MiniWebTest(IsolatedAsyncioTestCase):
         await self.api(claim, chat=CHAT, launch=view)
 
         for chat, debtor in ((TRIP, GUEST), (CHAT, FRIEND)):
-            review = dict(action="review", id=100, revision=1)
+            review = dict(action="review", id=100, revision=2)
             await self.api(review, chat=chat, launch=view)
-            save = dict(action="save", id=100, revision=2)
+            save = dict(action="save", id=100, revision=3)
             done = await self.api(save, chat=chat, launch=view)
             self.assertEqual(done["debts"], [{"from": debtor, "to": OWNER, "amount": 12500}])
             self.assertEqual(len(done["history"]), 1)
@@ -312,6 +322,110 @@ class MiniWebTest(IsolatedAsyncioTestCase):
         self.assertTrue(paid["history"][0]["payment"])
         await self.api(settle, status=409)
         self.assertEqual(len(self.ledger.recent_events(CHAT)), 2)
+
+    async def test_fx_group_admin_and_legacy_requests(self):
+        switch = dict(action="setCurrency", currency="JPY")
+        await self.api(switch, user=FRIEND, status=400)
+        lookup = self.telegram.get_chat_member.side_effect
+
+        def admin(chat_id, user_id):
+            member = lookup(chat_id, user_id)
+            if user_id == OWNER:
+                return SimpleNamespace(user=member.user, status="administrator")
+            return member
+
+        self.telegram.get_chat_member.side_effect = admin
+        state = await self.api(switch)
+        self.assertTrue(state["canSetCurrency"])
+        self.assertEqual(state["groupCurrency"], "JPY")
+        self.assertEqual(state["currencies"]["JPY"], 0)
+        self.assertEqual(self.ledger.currency(TRIP), "RUB")
+        await self.api(EXPENSE, status=409)
+        await self.api({**switch, "currency": []}, status=400)
+        request = dict(EXPENSE, currency="JPY", groupCurrency="JPY", total=101)
+        state = await self.api(request)
+        switch["currency"] = "EUR"
+        await self.api(switch, status=400)
+        rev = state["drafts"][0]["revision"]
+        await self.api(dict(action="review", id=100, revision=rev))
+        done = await self.api(dict(action="save", id=100, revision=rev + 1))
+        self.assertEqual(done["debts"][0]["amount"], 50)
+        await self.api(switch, status=400)
+        await self.api(dict(action="settle", **{"from": FRIEND}, version=done["version"]))
+        state = await self.api(switch)
+        self.assertEqual(state["groupCurrency"], "EUR")
+        self.assertEqual([e["groupCurrency"] for e in state["history"]], ["JPY", "JPY"])
+
+    async def test_fx_chat_to_mini_quote_pinned_at_purchase_time_and_shared_once(self):
+        draft = Draft(OWNER, "expense:unique", Receipt([], 6000), expense_name="Ужин")
+        prepare_currency(draft, "RUB", 5001)
+        self.bot.drafts[CHAT, 100] = draft
+        self.bot.mini.attach(draft, CHAT)
+        view = draft.app_url.split("=")[-1]
+        initial = await self.api({"action": "state"}, chat=None, launch=view)
+        self.assertEqual(initial["focus"], 100)
+        self.assertEqual(initial["drafts"][0]["title"], "Ужин")
+        self.assertTrue(initial["drafts"][0]["pendingCurrency"])
+        data = dict(id=100, revision=0, currency="EUR", occurredAt=4501)
+        quote = Quote("EUR", "RUB", Decimal("89.123"), 4501, 3600, "test")
+        with patch("receiptbot.mini.get_quote", return_value=quote):
+            preview = await self.api(dict(data, action="quote", total=6000))
+            self.assertEqual(preview["convertedTotal"], 534738)
+            self.assertEqual(preview["groupKey"], initial["groupKey"])
+        with patch("receiptbot.fx.get_quote", return_value=quote) as lookup:
+            await self.api(dict(data, action="currency"), user=FRIEND, status=400)
+            selected = await self.api(dict(data, action="currency", rate="0.01", convertedTotal=1))
+            lookup.assert_awaited_once_with("EUR", "RUB", 4501)
+        self.assertEqual(selected["drafts"][0]["rate"], "89.123")
+        self.assertEqual(selected["drafts"][0]["occurredAt"], 4501)
+        self.assertIn("EUR", self.telegram.edit_message_text.await_args.args[0])
+        self.telegram.send_message.assert_not_awaited()
+        await self.api(dict(data, action="currency"), status=409)
+        await self.api(dict(action="participants", id=100, revision=1, people=[OWNER, FRIEND]))
+        await self.api(dict(action="review", id=100, revision=2))
+        await self.api(dict(action="currency", id=100, revision=3, currency="RUB"), status=400)
+        result = await self.api(dict(action="save", id=100, revision=3))
+        self.assertEqual(result["debts"], [{"from": FRIEND, "to": OWNER, "amount": 267369}])
+        record, = result["history"]
+        self.assertEqual((record["originalTotal"], record["amount"]), (6000, 534738))
+        for key, value in quote.as_dict().items():
+            self.assertEqual(record[key], value)
+
+    async def test_fx_unavailable_rate_preserves_draft_until_retry(self):
+        request = dict(EXPENSE, currency="EUR", occurredAt=5000, groupCurrency="RUB")
+        for bad in (False, -1, "123", 0, int(time()) + 3600):
+            await self.api(dict(request, occurredAt=bad), status=400)
+        await self.api(dict(request, currency="fake"), status=400)
+        with patch("receiptbot.fx.get_quote", side_effect=NoRate("Нет курса")):
+            data = await self.api(request)
+            d, = data["drafts"]
+            self.assertEqual(d["requestedCurrency"], "EUR")
+            self.assertIsNone(d["convertedTotal"])
+            self.assertTrue(d["pendingCurrency"])
+            self.assertEqual(d["people"], [OWNER, FRIEND])
+            self.assertEqual(data["history"], [])
+            await self.api(dict(action="review", id=100, revision=0), status=400)
+            await self.api(dict(action="currency", id=100, currency="EUR", revision=0), status=400)
+        q = Quote("EUR", "RUB", Decimal("90"), 5000, 3600, "test")
+        with patch("receiptbot.fx.get_quote", return_value=q):
+            data = await self.api(dict(action="currency", id=100, currency="EUR", revision=0))
+        self.assertEqual(data["drafts"][0]["convertedShares"], {"10": 450045, "20": 450045})
+        self.assertEqual(data["debts"], [])
+        self.telegram.send_message.assert_awaited_once()
+
+    async def test_fx_slow_request_cannot_overwrite_another_choice(self):
+        draft = Draft(OWNER, "key", Receipt([Item("Чай", 200)], 200))
+        prepare_currency(draft, "RUB", 5000)
+        self.bot.drafts[CHAT, 100] = draft
+        async def change_while_loading(*args):
+            self.assertFalse(self.bot.changes.locked())
+            draft.revision += 1
+            return Quote("USD", "RUB", Decimal(80), 5000, 3600, "test")
+        with patch("receiptbot.fx.get_quote", side_effect=change_while_loading):
+            await self.api(dict(action="currency", id=100, revision=0, currency="USD"), status=409)
+        self.assertIs(self.bot.drafts[CHAT, 100], draft)
+        self.assertTrue(draft.pending_currency)
+        self.telegram.edit_message_text.assert_not_awaited()
 
     async def test_jpeg_scan_returns_one_ballot_and_protected_photo(self):
         data = jpeg()
