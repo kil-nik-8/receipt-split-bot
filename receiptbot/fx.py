@@ -166,6 +166,7 @@ async def select_currency(draft, currency, occurred_at=None):
         return replace(row, amount=amount(row.amount), unit_price=amount(row.unit_price), issue=issue)
 
     total = amount(draft.total)
+    discount = amount(draft.discount)
     items = [item(row) for row in draft.items]
     try:
         printed = amount(draft.receipt.total)
@@ -173,12 +174,16 @@ async def select_currency(draft, currency, occurred_at=None):
         # A corrected OCR guess with extra decimal places must not block a
         # whole-unit currency. The actual draft and any fiscal QR stay strict.
         printed = None
-    receipt = replace(draft.receipt, items=items, total=total if draft.expense_name else printed,
+    receipt = replace(draft.receipt, items=items, discount=discount, total=total if draft.expense_name else printed,
                       qr_total=amount(draft.receipt.qr_total))
-    options = portions(items)
+    options = portions(items, discount)
     quote = await get_quote(currency, draft.group_currency, when)
     check_total(quote, total)
     draft.receipt, draft.items, draft.total, draft.options = receipt, items, total, options
+    draft.discount = discount
+    if discount:
+        # A coarser currency can round a discounted portion down to zero.
+        draft.claims = {i: voters for i, voters in draft.claims.items() if options[i].amount > 0}
     draft.currency, draft.occurred_at, draft.quote = currency, when, quote
     draft.pending_currency = False
     draft.requested_currency = None

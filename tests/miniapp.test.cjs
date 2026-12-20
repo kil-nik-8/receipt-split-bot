@@ -24,7 +24,7 @@ async function open({signed=true,me=2,focus=8,search='',initial,groups=choices}=
     version:3,debts:[{from:2,to:1,amount:500}],history:[],drafts:[draft]
   };
   const calls=[],events={},status={},revoked=[],error={scrollIntoView(){}};
-  const preview={},split={},results={},timers=new Map();
+  const preview={},split={},results={},subtotal={},match={},timers=new Map();
   const stage={
     innerHTML:'',addEventListener(key,fn){events[key]=fn},setAttribute(){},
     querySelector(s){
@@ -32,7 +32,9 @@ async function open({signed=true,me=2,focus=8,search='',initial,groups=choices}=
       if(s==='#fx-preview'&&this.innerHTML.includes('id="fx-preview"')) return preview;
       if(s==='#fx-results') return results;
       if(s==='#split') return split;
-      return ['#subtotal','#match'].includes(s)?{}:null;
+      if(s==='#subtotal') return subtotal;
+      if(s==='#match'&&this.innerHTML.includes('id="match"')) return match;
+      return null;
     },
     querySelectorAll(){return []}
   };
@@ -42,7 +44,7 @@ async function open({signed=true,me=2,focus=8,search='',initial,groups=choices}=
     querySelector(s){return s==='#collector-screen'?stage:s==='#collector-status'?status:s==='#gallery'?file:{innerHTML:''}}
   };
   const app={
-    calls,draft,state,stage,error,status,file,revoked,preview,split,results,
+    calls,draft,state,stage,error,status,file,revoked,preview,split,results,subtotal,match,
     async tick(){
       for (const [fn,ms] of timers) {
         if (ms!==320) continue;
@@ -233,12 +235,162 @@ test('equal split shows the whole group, but only your own participation is edit
   Object.assign(a.draft,{byItem:false,canAssign:false,total:1500});
   await a.sync();
   assert.match(a.stage.innerHTML,/Позиции чека/);
-  assert.doesNotMatch(a.stage.innerHTML,/participant:1|setAll|data-act="review"/);
+  assert.doesNotMatch(a.stage.innerHTML,/participant:1|setAll|data-act="(review|assign|dish|mode|edit)/);
   await a.click('participant:2');
   assert.deepEqual(a.calls.at(-1).data,{action:'participants',id:8,revision:7,people:[1,2]});
   a.state.drafts=[];
   await a.sync();
   assert.match(a.stage.innerHTML,/Пока нет открытых/);
+});
+
+test('a paid line in an equal split requests confirmation and opens the same dish with the latest votes',async()=>{
+  const a=await open({me:1});
+  a.draft.byItem=false;
+  await a.sync();
+  assert.match(a.stage.innerHTML,/Разделить по позициям/);
+  assert.doesNotMatch(a.stage.innerHTML,/assign:1/);
+  const count=a.calls.length;
+  await a.click('assign:0');
+  await a.click('back');
+  await a.click('assign:0');
+  assert.equal(a.calls.length,count);
+  a.reply=({action})=>{
+    if(action==='mode') Object.assign(a.draft,{byItem:true,revision:8});
+  };
+  await a.click('confirm');
+  assert.deepEqual(a.calls.at(-1).data,{action:'mode',id:8,revision:7});
+  assert.match(a.stage.innerHTML,/Кто делит\?/);
+  await a.click('person:2');
+  await a.click('saveDish');
+  assert.deepEqual(a.calls.at(-1).data,{action:'claim',id:8,revision:8,index:0,people:[1,2]});
+});
+
+test('a pending receipt row resumes participant selection after the owner confirms currency',async()=>{
+  const a=await open({me:1});
+  Object.assign(a.draft,{currency:'RUB',occurredAt:when,pendingCurrency:true});
+  await a.sync();
+  assert.doesNotMatch(a.stage.innerHTML,/assign:1|data-act="claim/);
+  const count=a.calls.length;
+  await a.click('assign:0');
+  assert.equal(a.calls.length,count);
+  assert.match(a.stage.innerHTML,/&lt;img src=x&gt;/);
+  a.reply=({action})=>{
+    if(action==='currency') Object.assign(a.draft,{pendingCurrency:false,revision:8});
+  };
+  await a.click('applyCurrency');
+  assert.deepEqual(a.calls.at(-1).data,{action:'currency',currency:'RUB',groupCurrency:'RUB',id:8,revision:7,occurredAt:when});
+  await a.click('person:2');
+  await a.click('saveDish');
+  assert.deepEqual(a.calls.at(-1).data,{action:'claim',id:8,revision:8,index:0,people:[1,2]});
+  assert.match(a.stage.innerHTML,/data-act="dish:0"/);
+  await a.click('modeView:0');
+  await a.click('selectPerson:2');
+  await a.click('claim:0');
+  assert.equal(a.calls.at(-1).data.action,'claim');
+  const guest=await open({initial:json({...a.state,me:2,drafts:[{...a.draft,pendingCurrency:true}]})});
+  assert.doesNotMatch(guest.stage.innerHTML,/data-act="(assign|edit|exchange|claim|dish)/);
+});
+
+test('an OCR shortfall requires an explicit correction before opening the selected dish',async()=>{
+  const a=await open({me:1});
+  Object.assign(a.draft,{currency:'RUB',byItem:false,canAssign:false,total:1500,qr:1500});
+  await a.sync();
+  assert.match(a.stage.innerHTML,/До итога не хватает 5,01\s₽/);
+  assert.match(a.stage.innerHTML,/Сверить и распределить позиции/);
+  const count=a.calls.length;
+  await a.click('assign:0');
+  assert.match(a.stage.innerHTML,/readonly/);
+  assert.match(a.match.textContent,/5,01\s₽/);
+  await a.click('saveLines');
+  assert.match(a.error.textContent,/Сверьте итог/);
+  await a.click('addLine');
+  assert.equal(a.calls.length,count);
+  a.input('','Кофе',{line:'2',part:'0'});
+  a.input('','5,01',{line:'2',part:'1'});
+  assert.equal(a.match.textContent,'Суммы совпадают');
+  a.reply=({action,items})=>{
+    if(action==='edit') Object.assign(a.draft,{byItem:true,canAssign:true,revision:8,
+      items:items.map(item=>({...item,people:[]}))});
+  };
+  await a.click('saveLines');
+  assert.deepEqual(a.calls.at(-1).data,{action:'edit',id:8,revision:7,total:1500,
+    items:[{title:'<img src=x>',amount:999},{title:'Вода',amount:0},{title:'Кофе',amount:501}]});
+  await a.click('person:2');
+  await a.click('saveDish');
+  assert.deepEqual(a.calls.at(-1).data,{action:'claim',id:8,revision:8,index:0,people:[2]});
+});
+
+test('reconciliation follows the tapped dish through deletions and ignores blank rows',async()=>{
+  const a=await open({me:1});
+  a.draft.items.unshift({title:'Дубль',amount:999,people:[]},{title:'Ошибка',amount:50,people:[]});
+  Object.assign(a.draft,{byItem:false,canAssign:false,currency:'RUB'});
+  await a.sync();
+  assert.match(a.stage.innerHTML,/Сверх итога/);
+  await a.click('assign:2');
+  assert.match(a.match.textContent,/Лишние/);
+  await a.click('removeLine:0');
+  a.input('','',{line:'0',part:'0'});
+  a.input('','',{line:'0',part:'1'});
+  a.reply=({action,items})=>{
+    if(action==='edit') Object.assign(a.draft,{byItem:true,canAssign:true,revision:8,
+      items:items.map(item=>({...item,people:[]}))});
+  };
+  await a.click('saveLines');
+  assert.match(a.stage.innerHTML,/&lt;img src=x&gt;/);
+  await a.click('person:2');
+  await a.click('saveDish');
+  assert.deepEqual(a.calls.at(-1).data,{action:'claim',id:8,revision:8,index:0,people:[2]});
+});
+
+test('a payer can enter a verified discount and edit gross prices without deducting it twice',async()=>{
+  const a=await open({me:1});
+  Object.assign(a.draft,{byItem:false,canAssign:false,currency:'RUB',total:888,qr:888});
+  await a.sync();
+  await a.click('assign');
+  const count=a.calls.length;
+  for (const value of ['-1,11','1,12','9,99','0,001']) {
+    a.input('discount',value);
+    await a.click('saveLines');
+    assert.equal(a.calls.length,count);
+  }
+  a.input('discount','1,11');
+  assert.match(a.subtotal.textContent,/8,88\s₽/);
+  assert.equal(a.match.textContent,'Суммы совпадают');
+  a.reply=({action,discount})=>{
+    if(action==='edit'){
+      Object.assign(a.draft,{byItem:true,canAssign:true,revision:8,discount});
+      Object.assign(a.draft.items[0],{amount:888,gross:999,people:[]});
+    }
+  };
+  await a.click('saveLines');
+  assert.deepEqual(a.calls.at(-1).data,{action:'edit',id:8,revision:7,total:888,discount:111,
+    items:[{title:'<img src=x>',amount:999},{title:'Вода',amount:0}]});
+  assert.match(a.stage.innerHTML,/До скидки 9,99\s₽.*−1,11\s₽/);
+  assert.match(a.stage.innerHTML,/data-act="claim:0"/);
+  await a.click('edit');
+  assert.match(a.stage.innerHTML,/name="discount" value="1,11"/);
+  assert.equal(a.match.textContent,'Суммы совпадают');
+  a.input('discount','');
+  a.input('','8,88',{line:'0',part:'1'});
+  await a.click('saveLines');
+  assert.equal(a.calls.at(-1).data.discount,0);
+});
+
+test('manual foreign receipt uses the net amount for its quote and retains gross prices for edits',async()=>{
+  const a=await open({me:1,focus:null});
+  await a.click('tab:bills');
+  await a.click('manual');
+  await a.click('choose');
+  await a.click('chooseCurrency:EUR');
+  a.input('','Суп',{line:'0',part:'0'});
+  a.input('','65',{line:'0',part:'1'});
+  a.input('discount','5');
+  a.reply=data=>data.action==='quote'?quote(a):null;
+  await a.tick();
+  assert.equal(a.calls.at(-1).data.total,6000);
+  await a.click('saveLines');
+  const {discount,items,total}=a.calls.at(-1).data;
+  assert.deepEqual({discount,items,total},{discount:500,items:[{title:'Суп',amount:6500}],total:6000});
 });
 
 test('owner confirms a split change, then can choose all and cancel the draft',async()=>{

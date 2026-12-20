@@ -348,8 +348,9 @@ function exchange(p) {
   const source=b.pendingCurrency?'Выберите валюту покупки':'Валюта покупки';
   const field=`<span class="grow"><small>${source}</small><b class="big money">${b.total?money(b.total,b.currency,true):'Нет итога'}</b></span>`;
   return section(`<h2 class="wrap">${esc(b.title)}</h2>${currencyFields(p,field)}`,'inset fx-draft')+
-    note('Валюта расчётов группы · '+groupCurrency())+errorBox+
-    goButton('applyCurrency',b.pendingCurrency?'Перейти к разделению':'Сохранить','Check')+
+    note('Валюта расчётов группы · '+groupCurrency())+
+    (p.pick!=null?info('Вы выбираете участников для «'+b.items[p.pick].title+'». Сначала подтвердите валюту чека.'):'')+errorBox+
+    goButton('applyCurrency',b.pendingCurrency?(p.pick!=null?'Продолжить':'Перейти к разделению'):'Сохранить','Check')+
     (b.photo?goButton('photo','Показать оригинал','Image',''):'')+
     goButton('back',b.pendingCurrency?'К черновику':'Отмена','','');
 }
@@ -388,7 +389,7 @@ function updateQuote(p) {
     p.quote=null;
   }
   if (p.view==='expense') previewShares(p);
-  if (error||p.currency===groupCurrency()||(!total&&p.view!=='exchange')) {
+  if (error||p.currency===groupCurrency()||(!(total>0)&&p.view!=='exchange')) {
     node.textContent=error;
     return;
   }
@@ -456,6 +457,13 @@ function chooseDish(p) {
     participantList(p)+note('Снимите все отметки, чтобы оставить позицию свободной. Точные доли после округления будут видны в расчёте.')+
     goButton('saveDish','Сохранить выбор','Check');
 }
+function discountNote(b) {
+  if (!b.discount) return '';
+  const pending=b.pendingCurrency&&!b.requestedCurrency;
+  const gross=b.items.reduce((v,i)=>v+(i.gross??i.amount),0);
+  return note('До скидки '+money(gross,b.currency,pending)+' · Скидка или бонусы −'+
+    money(b.discount,b.currency,pending)+'. Скидка распределена пропорционально стоимости позиций.');
+}
 function review(b) {
   const shares=convertedShares(b),after=balance(shares),changes=hasDebt(b);
   const preview=changes?heading('Баланс после расчёта')+section(
@@ -465,7 +473,7 @@ function review(b) {
     :info('Вся сумма у плательщика. Чек закроется без записи в историю, баланс останется прежним.');
   return section(`${receiptDisc(b)}<h2 class="wrap">${esc(b.title)}</h2>
     <strong class="big money">${money(b.convertedTotal??b.total)}</strong><small>${esc(paidBy(b.owner))}</small>`+
-    rateInfo(b,b.total),'minihero')+
+    rateInfo(b,b.total),'minihero')+discountNote(b)+
     heading('По участникам')+sharesRows(b.owner,shares)+(owner(b)?preview+
     goButton('save',changes?'Подтвердить расчёт':'Закрыть без долгов','Check')+
     goButton('reopen','Вернуться к выбору','ArrowLeft',''):info('Плательщик проверяет суммы. Голосование приостановлено.'));
@@ -512,7 +520,41 @@ function byParticipant(b) {
       allowed?'participant:'+id:'',pressed(checked));
   }).join('');
   return heading('Делим поровну',choose?(ids.every(id=>b.people.includes(id))?'Снять все':'Выбрать всех'):'','setAll')+
-    section(rows,'compact')+(!choose?note('Вы можете изменить только своё участие.'):'');
+    section(rows,'compact')+(!choose?note('Вы можете изменить только своё участие.'+
+      (!b.expense&&b.canAssign?' Перейти к разделению по позициям может плательщик.':'')):'');
+}
+// Every priced row remains a way into assignment, even if the group is
+// currently splitting equally. A tap never changes the shared bill by itself.
+function receiptLines(b) {
+  const pending=b.pendingCurrency&&!b.requestedCurrency;
+  return section(b.items.map((item,k)=>{
+    const active=owner(b)&&!b.expense&&item.amount>0;
+    const hint=b.pendingCurrency?'Подтвердить валюту':b.canAssign?'Выбрать участников':'Сверить и распределить';
+    const tail=item.amount===0?'<small>Бесплатно</small>':amount(item.amount,b.currency,pending);
+    return row('',item.title||'Без названия',item.issue||(active?hint:''),tail+(active?chevron:''),
+      active?'assign:'+k:'');
+  }).join(''),'compact');
+}
+function mismatchText(b) {
+  if (!b.total) return 'Итог чека не найден. Укажите его для распределения позиций.';
+  const gap=b.total-sum(b.items);
+  if (b.items.some(i=>i.amount<0)) return 'Перенесите скидку из списка позиций в поле «Скидка или списанные бонусы».';
+  return 'Сумма позиций '+money(sum(b.items),b.currency)+'. '+
+    (gap>0?'До итога не хватает ':'Сверх итога ')+money(Math.abs(gap),b.currency)+'.';
+}
+function startAssignment(b,pick) {
+  if (!b||b.expense||!owner(b)||b.reviewing) return;
+  if (pick!=null&&!(b.items[pick]?.amount>0)) return;
+  if (b.pendingCurrency) return go('exchange',{...exchangeData(b),pick});
+  if (!b.canAssign) return go('edit',{...editData(b),pick});
+  if (!b.byItem) return go('confirm',{id:b.id,revision:b.revision,action:'mode',pick,
+    title:'Разделить чек по позициям?',
+    message:'Каждый участник оплатит свои позиции. Общее блюдо делится поровну между теми, кто его выбрал.',
+    cta:'К позициям'});
+  if (pick!=null) {
+    const item=b.items[pick];
+    go('dish',{id:b.id,index:pick,revision:b.revision,title:item.title,value:item.amount,currency:b.currency,people:[...item.people]});
+  }
 }
 function receipt(p) {
   const b=bill(p.id);
@@ -526,6 +568,7 @@ function receipt(p) {
   const summary=section(`<div class="between">${nameLine(b.title,paidBy(b.owner))}
       <b class="money aggregate">${total?money(total):b.total?money(b.total,b.currency,pending):'Нет итога'}</b></div>
     ${b.pendingCurrency?'':rateInfo(b,b.total)}
+    ${discountNote(b)}
     ${bar}<div class="between sm light"><span>${text}</span>${b.byItem&&!b.pendingCurrency?
       `<b class="${missing.length?'blue':'pos'}">${missing.length?'Осталось '+money(sum(missing),b.currency):'Всё готово'}</b>`:''}</div>
     ${b.photo||payer?`<div class="between">
@@ -534,30 +577,32 @@ function receipt(p) {
     </div>`:''}
     ${payer&&!b.pendingCurrency?button('exchange',icon('ArrowRightLeft',16)+'Валюта и время оплаты','link'):''}`,'inset');
   if (b.pendingCurrency) {
-    const lines=b.items.map(i=>row('',i.title||'Без названия',i.issue,amount(i.amount,b.currency,pending))).join('');
     return summary+(payer?goButton('exchange','Выбрать валюту','ArrowRightLeft'):'')+
-      (lines?heading('Позиции')+section(lines,'compact'):'')+errorBox+
+      (b.items.length?heading('Позиции')+receiptLines(b):'')+errorBox+
       (payer?goButton('cancel',b.expense?'Отменить расход':'Отменить чек','','danger'):goButton('back','Готово','Check'));
   }
-  const discrepancy=mismatch?info((b.total?'Сумма позиций '+money(sum(b.items),b.currency)+'. ':'Не удалось прочитать итог. ')+
-    (payer?'Исправьте чек для выбора по позициям.':'Исправить чек может плательщик.')+
-    (b.total?' Сейчас доступно деление поровну.':'')):'';
+  const discrepancy=mismatch?info(mismatchText(b)+(payer?
+    ' Сверьте чек, чтобы назначить блюда участникам.':' Сверить чек может плательщик.')):'';
+  const assign=payer&&!b.expense&&!b.byItem?
+    goButton(mismatch?'assign':'mode',mismatch?'Сверить и распределить позиции':'Разделить по позициям','Utensils'):'';
   const items=!b.byItem&&b.items.length?`<details><summary>Позиции чека · ${b.items.length}</summary>${
-    section(b.items.map(i=>row('',i.title||'Без названия',i.issue,amount(i.amount,b.currency))).join(''),'compact')
+    receiptLines(b)
   }</details>`:'';
   const unavailable=!b.total&&!b.canAssign;
   const choices=unavailable?'':(b.byItem?byItem(b,p):byParticipant(b));
   const controls=payer?(
     (!unavailable?goButton('review','Проверить расчёт','ArrowRight'):'')+
-    (b.canAssign?goButton('mode',b.byItem?'Разделить весь чек поровну':'Разделить по позициям','',''):'')+
+    (b.byItem?goButton('mode','Разделить весь чек поровну','',''):'')+
     goButton('cancel',b.expense?'Отменить расход':'Отменить чек','','danger')):goButton('back','Готово','Check');
-  return summary+discrepancy+items+choices+missingFriends()+errorBox+controls;
+  return summary+discrepancy+assign+items+choices+missingFriends()+errorBox+controls;
 }
 function editData(b) {
   return {
     id:b?.id,revision:b?.revision,expense:b?.expense,photo:b?.photo,qr:b?.qr,nonce:nonce(),
+    assign:b&&!b.expense&&!b.pendingCurrency&&!b.canAssign,
     currency:b?.currency||groupCurrency(),hideUnit:b?.pendingCurrency&&!b.requestedCurrency,
-    lines:b?.items.length?b.items.map(i=>[i.title,numeric(i.amount,b.currency),i.issue]):[['',''],['','']],
+    lines:b?.items.length?b.items.map(i=>[i.title,numeric(i.gross??i.amount,b.currency),i.issue]):[['',''],['','']],
+    discount:b?.discount?numeric(b.discount,b.currency):'',
     target:numeric(b?.qr||b?.total,b?.currency),
   };
 }
@@ -571,7 +616,11 @@ function edit(p) {
   const suffix=p.hideUnit?'':', '+esc(unit(p.currency));
   const rows=p.expense?'':`<div class="between"><strong>Позиции</strong><small>Сумма${suffix}</small></div>
     ${list}${button('addLine',icon('Plus',17)+'Добавить позицию','link')}<div class="sep"></div>
-    <div class="between"><b>Сумма позиций</b><strong class="money" id="subtotal"></strong></div>`;
+    <label>Скидка или списанные бонусы${suffix}
+      <input inputmode="decimal" maxlength="16" name="discount" value="${esc(p.discount)}" placeholder="0"></label>
+    <small>Укажите цены до общей скидки и сумму списания без минуса. Если цены уже со скидкой, оставьте поле пустым.</small>
+    <div class="sep"></div>
+    <div class="between"><b>К оплате</b><strong class="money" id="subtotal"></strong></div>`;
   const target=manual?'':`${!p.expense?'<div class="sep"></div>':''}
     <label>${p.qr?'Итог из QR':p.expense?'Сумма расхода':'Итог чека'}${suffix}
       <input name="checkTotal" inputmode="decimal" maxlength="16" placeholder="0" value="${esc(p.target)}" ${p.qr?'readonly':''}></label>
@@ -581,15 +630,20 @@ function edit(p) {
     section(fresh.items.map(i=>row('',i.title,i.people.map(me).join(', '),amount(i.amount,fresh.currency))).join('')+
       row('','Итог в группе',fresh.byItem?'':fresh.people.map(me).join(', '),amount(fresh.total,fresh.currency)),'compact')+
     goButton('reloadEdit','Загрузить из группы вместо моих правок','RotateCcw',''):'';
-  return (p.photo?button('photo',icon('Image',18)+'Посмотреть оригинал','link invoice'):'')+
+  const reconcile=p.assign?info('Сверьте позиции с оригиналом. Проверьте, нет ли лишних строк, и укажите общую скидку, если она есть.'):'';
+  return (p.photo?button('photo',icon('Image',18)+'Посмотреть оригинал','link invoice'):'')+reconcile+
     section((manual?currencyFields(p)+'<div class="sep"></div>':'')+rows+target,'inset')+conflict+
     info(manual?'Голосование появится в группе «'+state.groupLabel+'». Долги изменятся после вашего подтверждения.':
       'После сохранения все отметки участников будут сброшены.')+
-    errorBox+goButton('saveLines',manual?'Создать голосование':p.conflict?'Заменить моими данными и сбросить отметки':'Сохранить и сбросить отметки','Check');
+    errorBox+goButton('saveLines',manual?'Создать голосование':p.conflict?'Заменить моими данными и сбросить отметки':
+      p.assign?'Сохранить и перейти к позициям':'Сохранить и сбросить отметки','Check');
 }
+const filledLines = p => p.lines.filter(l=>l[0].trim()||l[1].trim());
+const discountValue = p => p.discount.trim()?parse(p.discount,p.currency):0;
 function subtotal(p) {
-  const values=p.lines.filter(l=>l[0].trim()||l[1].trim()).map(l=>parse(l[1],p.currency));
-  return values.some(n=>n==null)?null:values.reduce((sum,n)=>sum+n,0);
+  const values=filledLines(p).map(l=>parse(l[1],p.currency));
+  const discount=discountValue(p);
+  return discount==null||values.some(n=>n==null)?null:values.reduce((sum,n)=>sum+n,0)-discount;
 }
 function updateMatch(p) {
   if (p.expense) return;
@@ -599,21 +653,26 @@ function updateMatch(p) {
   if (!node) return;
   const expected=parse(p.target,p.currency), diff=expected-n;
   node.className=!expected?'dim':diff?'neg':'pos';
-  node.textContent=n==null?'Проверьте суммы позиций':!expected?'Сверьте итог с оригиналом':diff?
+  node.textContent=n==null||n<0?'Проверьте суммы позиций и скидку':!expected?'Сверьте итог с оригиналом':diff?
     (diff>0?'Не хватает ':'Лишние ')+money(Math.abs(diff),p.currency,p.hideUnit):'Суммы совпадают';
 }
 function submitLines(p) {
   if (fxError(p)) return warn(fxError(p));
-  const items=p.expense?[]:p.lines.filter(l=>l[0].trim()||l[1].trim())
+  const items=p.expense?[]:filledLines(p)
     .map(([text,value])=>({title:text.trim(),amount:parse(value,p.currency)}));
   if (!p.expense&&(!items.length||items.some(i=>!i.title||i.amount==null))) {
     return warn('Введите название и сумму каждой позиции. У бесплатных позиций укажите 0. '+(p.hideUnit?'':fractionHint(p.currency)));
   }
-  const total=p.id==null?sum(items):parse(p.target,p.currency);
+  const discount=p.expense?0:discountValue(p);
+  if (discount==null||discount>0&&discount>=sum(items)) return warn('Введите сумму скидки без минуса. Она должна быть меньше суммы позиций.');
+  const net=sum(items)-discount;
+  const total=p.id==null?net:parse(p.target,p.currency);
   if (!total||total>=10**(8+precision(p.currency))) return warn('Проверьте итог. До запятой допустимо до восьми цифр. '+(p.hideUnit?'':fractionHint(p.currency)));
-  if (!p.expense&&sum(items)!==total) return warn('Сверьте итог с суммой позиций.');
-  if (p.id==null) return send({action:'manual',items,total,nonce:p.nonce,...fxData(p)});
-  return mutate('edit',{items,total},p);
+  if (!p.expense&&net!==total) return warn('Сверьте итог с суммой позиций за вычетом скидки.');
+  const data={items,total};
+  if (discount||bill(p.id)?.discount) data.discount=discount;
+  if (p.id==null) return send({action:'manual',...data,nonce:p.nonce,...fxData(p)});
+  return mutate('edit',data,p);
 }
 function submitExpense(p) {
   if (fxError(p)) return warn(fxError(p));
@@ -947,6 +1006,7 @@ async function refreshAfterConflict(error) {
   else if (old.view==='edit'&&old.id!=null&&!bill(old.id).reviewing&&
            (bill(old.id).currency||groupCurrency())===old.currency) {
     old.conflict=true;
+    delete old.pick;
     old.revision=bill(old.id).revision;
     render();
   } else if (['edit','confirm','dish','exchange'].includes(old.view)&&old.id!=null) back();
@@ -984,6 +1044,13 @@ async function send(payload,endpoint='/api') {
       tab('bills');feedback='Расчёт отменён';
     } else if (['dish','edit','confirm','exchange'].includes(old.view)) {
       back();
+      const current=bill(old.id);
+      if (old.pick!=null&&current&&route().view==='bill'&&route().id===old.id) {
+        // The editor skips blank rows when sending the updated list.
+        const index=old.view==='edit'?filledLines(old).indexOf(old.lines[old.pick]):old.pick;
+        if (current.byItem&&current.items[index]?.amount>0) route().mode=1;
+        startAssignment(current,index);
+      } else if ((old.assign||action==='mode')&&current?.byItem) window.scrollTo(0,0);
     } else {
       render(['review','reopen'].includes(action)?0:null);
       if (action==='state') feedback='Данные обновлены';
@@ -1106,6 +1173,8 @@ function handle(cmd,a,z) {
       return;
     case 'removeLine':
       p.lines.splice(k,1);
+      if (p.pick===k) delete p.pick;
+      else if (p.pick>k) p.pick--;
       if (!p.lines.length) p.lines.push(['','']);
       return render();
     case 'saveLines':return submitLines(p);
@@ -1122,18 +1191,15 @@ function handle(cmd,a,z) {
     }
     case 'participant':return mutate('participants',{people:toggle(b.people,k)});
     case 'setAll':return mutate('participants',{people:ids.every(id=>b.people.includes(id))?[]:ids});
-    case 'dish':{
-      const item=b.items[k];
-      return go('dish',{id:p.id,index:k,revision:b.revision,title:item.title,value:item.amount,currency:b.currency,people:[...item.people]});
-    }
+    case 'assign':return startAssignment(b,a==null?undefined:k);
+    case 'dish':return startAssignment(b,k);
     case 'saveDish':return mutate('claim',{index:p.index,people:p.people},p);
     case 'cancel':return go('confirm',{id:b.id,revision:b.revision,action:'cancel',
       title:b.expense?'Отменить расход?':'Отменить чек?',message:b.title+' · Отметки всех участников исчезнут. Баланс останется прежним.',
       cta:'Да, отменить'});
-    case 'mode':return go('confirm',{id:b.id,revision:b.revision,action:'mode',
-      title:b.byItem?'Разделить поровну?':'Вернуться к позициям?',
-      message:b.byItem?'Проверьте состав участников после переключения. Вы сможете добавить или убрать людей.':
-        'У каждого блюда будут свои участники. Проверьте отметки перед расчётом.',cta:b.byItem?'Разделить поровну':'К позициям'});
+    case 'mode':return !b.byItem?startAssignment(b):go('confirm',{id:b.id,revision:b.revision,action:'mode',
+      title:'Разделить поровну?',message:'Проверьте состав участников после переключения. Вы сможете добавить или убрать людей.',
+      cta:'Разделить поровну'});
     case 'confirm':return p.action==='setCurrency'?send({action:p.action,currency:p.currency}):mutate(p.action,{},p);
     case 'review':{
       if (!b.byItem&&!b.people.length) return warn('Выберите участников расчёта.');
@@ -1174,9 +1240,10 @@ stage.addEventListener('input',event=>{
   }
   if (p.view==='edit') {
     if (el.name==='checkTotal'&&!p.qr) p.target=el.value;
+    else if (el.name==='discount') p.discount=el.value;
     else if (el.dataset.line!=null) p.lines[+el.dataset.line][+el.dataset.part]=el.value;
     updateMatch(p);
-    if (p.id==null&&el.dataset.part==='1') updateQuote(p);
+    if (p.id==null&&(el.dataset.part==='1'||el.name==='discount')) updateQuote(p);
   }
 });
 stage.addEventListener('submit',event=>{

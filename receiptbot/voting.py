@@ -1,6 +1,6 @@
 """One shared ballot. Items are in purchase currency, transfers in group currency."""
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -43,6 +43,7 @@ class Portion:
     amount: int
     quantity: int | None = None
     issue: str | None = None
+    gross: int | None = None
 
     def button_text(self, voters, currency="RUB"):
         name = self.label if len(self.label) <= 25 else self.label[:15] + "…" + self.label[-8:]
@@ -50,8 +51,8 @@ class Portion:
         return f"{name} · {price}" + (f" · {voters} чел." if voters else "")
 
 
-def portions(items: list[Item]) -> list[Portion]:
-    """Keep /item row numbers stable when expanding a verified quantity."""
+def portions(items: list[Item], discount: int = 0) -> list[Portion]:
+    """Expand verified quantities before allocating a receipt-wide discount."""
     result = []
     for row, item in enumerate(items, 1):
         name = " ".join(item.name.split())[:55]
@@ -63,7 +64,21 @@ def portions(items: list[Item]) -> list[Portion]:
                                       issue=item.issue if part == 1 else None))
         else:
             result.append(Portion(f"{row}. {name}", item.amount, qty, item.issue))
-    return result
+    if not discount:
+        return result
+    gross = sum(p.amount for p in result)
+    if not 0 < discount < gross or any(p.amount < 0 for p in result):
+        # A partial /item correction may temporarily leave too few priced rows.
+        # Keep the original rows editable. Draft.can_assign blocks voting.
+        return result
+    net = gross - discount
+    parts = [divmod(p.amount * net, gross) for p in result]
+    extra = net - sum(whole for whole, _ in parts)
+    # Stable ties use receipt order. A free row can never receive a spare unit.
+    order = sorted(range(len(parts)), key=lambda i: -parts[i][1])
+    rounded_up = set(order[:extra])
+    return [replace(p, amount=parts[i][0] + (i in rounded_up), gross=p.amount)
+            for i, p in enumerate(result)]
 
 
 def tally(options, claims, owner):
@@ -114,6 +129,8 @@ def currency_prompt(draft, names, key, cancel):
     if not draft.expense_name and draft.items:
         sample = ", ".join(" ".join(i.name.split())[:36] for i in draft.items[:3])
         lines.append(sample + ("…" if len(draft.items) > 3 else ""))
+        if draft.discount:
+            lines.append("Скидка или бонусы · −" + money(draft.discount, draft.currency).rsplit(" ", 1)[0])
     lines.append(compose(mention(draft.owner, names), ", в какой валюте платили?"))
     lines.append("Валюта долгов группы · " + QUICK_CURRENCIES.get(draft.group_currency, draft.group_currency))
     if draft.requested_currency:
@@ -147,6 +164,8 @@ def summary(draft, names):
     payee = mention(payer, names)
     lines = [compose(f"{title} {money(draft.total, draft.currency)}{exchange_note(draft)}\nПлательщик · ", payee),
              f"Доля плательщика · {money(shares.get(payer, 0), draft.group_currency)}"]
+    if draft.discount:
+        lines[0] = compose(lines[0], "\nСкидка или бонусы · −", money(draft.discount, draft.currency))
     for user in sorted(shares):
         if user != payer and shares[user]:
             amount = money(shares[user], draft.group_currency)
@@ -219,7 +238,8 @@ def preview(draft, names):
             lines.append(item_line(i, item, currency=currency))
         if not count:
             lines.append("Позиции не найдены.")
-        lines.append(f"Сумма позиций {money(draft.subtotal, currency)}")
+        label = "Сумма позиций после вычета" if draft.discount else "Сумма позиций"
+        lines.append(f"{label} {money(draft.subtotal, currency)}")
     if not draft.expense_name:
         lines.extend(draft.receipt_checks())
     if not draft.by_item and not draft.expense_name and draft.total:

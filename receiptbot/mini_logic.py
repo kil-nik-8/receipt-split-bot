@@ -34,6 +34,7 @@ def _view(message: int, draft: Draft) -> dict:
     # Use the same portion indices (including free rows) as Telegram callback buttons.
     items = [
         {"title": _portion_title(draft, option.label), "amount": option.amount, "issue": option.issue,
+         **({"gross": option.gross} if option.gross is not None else {}),
          "people": sorted(draft.claims.get(index, ()))}
         for index, option in enumerate(draft.options)
     ]
@@ -43,7 +44,7 @@ def _view(message: int, draft: Draft) -> dict:
     return {
         "id": message, "revision": draft.revision, "owner": draft.owner,
         "title": draft.expense_name or f"Чек №{message}", "expense": bool(draft.expense_name),
-        "total": draft.total, "qr": draft.receipt.qr_total,
+        "total": draft.total, "qr": draft.receipt.qr_total, "discount": draft.discount,
         "byItem": draft.by_item, "canAssign": draft.can_assign, "reviewing": draft.reviewing,
         "people": sorted(draft.people), "items": items,
         "currency": draft.currency, "groupCurrency": draft.group_currency, "occurredAt": draft.occurred_at,
@@ -93,7 +94,7 @@ def amount(value, currency, *, free=False) -> int:
     return value
 
 
-def _items(data: dict, total: int, currency: str) -> list[Item]:
+def _items(data: dict, total: int, currency: str, discount: int) -> list[Item]:
     rows = data.get("items")
     if not isinstance(rows, list) or not 1 <= len(rows) <= MAX_ITEMS:
         raise ValueError(f"В чеке должно быть от 1 до {MAX_ITEMS} позиций.")
@@ -102,8 +103,8 @@ def _items(data: dict, total: int, currency: str) -> list[Item]:
         if not isinstance(row, dict):
             raise ValueError("Проверьте позиции чека.")
         items.append(Item(_title(row.get("title")), amount(row.get("amount"), currency, free=True)))
-    if sum(item.amount for item in items) != total:
-        raise ValueError("Сумма позиций не совпадает с итогом.")
+    if sum(item.amount for item in items) - discount != total:
+        raise ValueError("Сумма позиций за вычетом скидки не совпадает с итогом.")
     return items
 
 
@@ -127,8 +128,12 @@ def create_draft(chat: int, user: int, names: dict[int, str], data: dict) -> Dra
     token = f"mini:{action}:{chat}:{user}:{nonce.lower()}"
     currency = require_currency(data.get("currency", "RUB"))
     total = amount(data.get("total"), currency)
+    discount = amount(data.get("discount", 0), currency, free=True)
     if action == "manual":
-        return Draft(user, token, Receipt(_items(data, total, currency), total), currency=currency)
+        items = _items(data, total, currency, discount)
+        return Draft(user, token, Receipt(items, total, discount=discount), currency=currency)
+    if discount:
+        raise ValueError("Для расхода укажите сумму после скидки.")
     people = _people(data, names)
     if not people:
         raise ValueError("Выберите участников.")
@@ -140,19 +145,21 @@ def create_draft(chat: int, user: int, names: dict[int, str], data: dict) -> Dra
 
 def _edit(draft: Draft, data: dict):
     total = amount(data.get("total"), draft.currency)
+    discount = amount(data.get("discount", draft.discount), draft.currency, free=True)
     if draft.quote:
         check_total(draft.quote, total)
     if draft.expense_name:
-        if data.get("items") != []:
-            raise ValueError("У расхода нет позиций.")
+        if data.get("items") != [] or discount:
+            raise ValueError("У расхода нет позиций и общей скидки.")
         items = []
     else:
         if draft.receipt.qr_total and total != draft.receipt.qr_total:
             raise ValueError("Итог должен совпадать с суммой из QR.")
-        items = _items(data, total, draft.currency)
+        items = _items(data, total, draft.currency, discount)
     # Finish validation before invalidating any Telegram callbacks or votes.
-    options = portions(items)
+    options = portions(items, discount)
     draft.items, draft.total, draft.options = items, total, options
+    draft.discount = discount
     draft.skipped.clear()
     draft.claims.clear()
     draft.people = {draft.owner}

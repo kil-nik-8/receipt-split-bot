@@ -108,6 +108,27 @@ class MiniAppDraftTest(unittest.TestCase):
         self.assertEqual((d.total, d.people, d.expense_name), (500, {1}, "Такси домой"))
         self.rejected(1, action="review")
 
+    def test_manual_discount_and_gross_edits_use_net_target_and_keep_qr_fixed(self):
+        data = dict(MANUAL, total=402, discount=98)
+        self.draft = d = create_draft(-1, 1, NAMES, data)
+        self.assertEqual((d.options[1].amount, d.options[1].gross), (402, 500))
+        self.assertTrue(d.by_item)
+        for value in (True, "98", 98.0, -1, 500, 99):
+            with self.assertRaises(ValueError):
+                create_draft(-1, 1, NAMES, {**data, "discount": value})
+        with self.assertRaises(ValueError):
+            create_draft(-1, 1, NAMES, dict(EXPENSE, discount=35))
+        self.draft = d = Draft(1, "key", Receipt([Item("Чай", 500)], 402, qr_total=402))
+        self.rejected(2, action="edit", items=ITEMS, total=402, discount=98)
+        self.rejected(1, action="edit", items=ITEMS, total=401, discount=99)
+        self.rejected(1, action="edit", items=ITEMS, total=402, discount=99)
+        mutate(d, 1, NAMES, dict(action="edit", items=ITEMS, total=402, discount=98))
+        self.assertEqual((d.discount, d.options[1].amount, d.options[1].gross), (98, 402, 500))
+        mutate(d, 1, NAMES, dict(action="claim", index=1, people=[2, 3]))
+        self.assertEqual(d.validated_shares(), {1: 0, 2: 201, 3: 201})
+        mutate(d, 1, NAMES, dict(action="edit", items=[dict(title="Чай", amount=402)], total=402, discount=0))
+        self.assertEqual((d.discount, d.options[0].gross), (0, None))
+
     def test_create_idempotency_scope_and_validation(self):
         token = create_draft(-1, 1, NAMES, EXPENSE).token
         self.assertEqual(token, create_draft(-1, 1, NAMES, {**EXPENSE, "nonce": NONCE.upper()}).token)

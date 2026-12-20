@@ -1,5 +1,5 @@
 import unittest
-from receiptbot.parser import parse
+from receiptbot.parser import parse, totals
 from receiptbot.types import Item
 
 
@@ -31,6 +31,74 @@ class TestParser(unittest.TestCase):
         r = parse(["Пельмени 350,00", "Купон -50,00", "Итог 300,00"])
         self.assertEqual(r.subtotal, 35000)
         self.assertFalse(r.matches)
+
+    def test_subtotal_ends_dishes_but_amount_due_wins_after_points(self):
+        lines = ["Суп 380.00", "Чай 110.00", "Всего: 490.00", "Клуб БОНУСЫ -90.00",
+                 "Предоплата", "Клуб Бонус 90.00 0.00", "Итого к оплате: 400.00", "Рубли 400.00"]
+        self.assertEqual(totals(lines), (2, 40000))
+        receipt = parse(lines)
+        self.assertEqual([x.name for x in receipt.items], ["Суп", "Чай"])
+        self.assertEqual(receipt.total, 40000)
+        self.assertEqual(receipt.discount, 9000)
+        self.assertTrue(receipt.matches)
+
+    def test_require_the_printed_debit_and_an_independent_final_amount(self):
+        body = ["Суп 220.00", "Чай 110.00", "Всего 330.00"]
+        for line in (["Скидка 10% -33,00"], ["Списание бонусов", "−33.00"],
+                     ["Списано 33 балла"], ["Скидка 20.00", "Оплачено бонусами 13.00"],
+                     ["Бонусы −33.00", "Списано бонусами 33.00"]):
+            with self.subTest(line=line):
+                result = parse(body + line + ["Итого к оплате 297.00"])
+                self.assertEqual((result.discount, result.subtotal, result.matches), (3300, 29700, True))
+                self.assertEqual(sum(r.amount for r in result.items), 33000)
+        self.assertTrue(parse(body + ["Бонусы -33.00"], 29700).matches)
+        self.assertTrue(parse(["Рис 2000,00", "Списано бонусами 1 000", "К оплате 1000,00"]).matches)
+        self.assertEqual(totals(["Сбор (+10%): 240,00", "Итого к оплате:"])[1], 24000)
+        self.assertFalse(parse(["Рис 115.00", "Всего 125.00", "Скидка 15.00", "К оплате 100.00"]).matches)
+        for line in ("Начислено 33 бонуса", "Остаток бонусов 33.00", "Бонусы 33.00",
+                     "Бонусы -32.00", "Скидка 33%", "Скидка до 33%", "Предоплата 33.00", ""):
+            with self.subTest(line=line):
+                result = parse(body + [line, "К оплате 297,00"])
+                self.assertEqual(result.discount, 0)
+                self.assertFalse(result.matches)
+        self.assertEqual(parse(body + ["Скидка 33.00", "К оплате 300.00"], 29700).discount, 0)
+        self.assertEqual(parse(["Суп 297.00", "Скидка -33.00", "К оплате 297.00"]).discount, 0)
+
+    def test_wrapped_menu_labels_and_a_price_offset_by_one_row(self):
+        for a, b in (("Cold 250m1", "Салат 2.00 400.00"), ("Cold 250m1 400.00", "Салат 2.00")):
+            with self.subTest(shifted=a):
+                r = parse(["Блюдо Кол-во Сумма", "Tea 1.00 120.00", a, b, "с огурцом", "и сыром",
+                           "Сок 1.00 100.00", "Всего: 620.00", "Бонусы −20.00", "К оплате 600.00"])
+                self.assertTrue(r.matches)
+                self.assertEqual(r.items, [Item("Tea Cold 250ml", 12000), Item("Салат с огурцом и сыром", 40000, 2, 20000),
+                                           Item("Сок", 10000)])
+
+    def test_standalone_total_and_ocr_lookalikes_are_never_items(self):
+        for label in ("Всего:", "BCEГO", "ВСЕГ0", "B C E r O", "** Всего **"):
+            for suffix in ([label + " = 1 230,50"], [label, "1 230,50 ₽"]):
+                with self.subTest(suffix=suffix):
+                    r = parse(["Рыба 1230.50", *suffix])
+                    self.assertEqual(r.items, [Item("Рыба", 123050)])
+                    self.assertEqual(r.total, 123050)
+        self.assertEqual(totals(["Всего 400,00", "Итого 350.00", "K OПЛATE", "=320,00"]), (0, 32000))
+        self.assertEqual(totals(["Всего: 1 200", "Начислено бонусов 20.00"]), (0, 120000))
+        self.assertEqual(totals(["Всего: 1 200", "ИтогоКоплате 950,00"]), (0, 95000))
+        self.assertEqual(totals(["Сумма заказа 500.00", "Списано 80 баллов", "Итого 420.00"]), (0, 42000))
+
+    def test_item_counts_and_loyalty_metadata_are_not_grand_totals(self):
+        r = parse(["Всего позиций: 3", "Всего 3 шт.", "Итог скидки: 10,00", "Всего скидок 10,00", "Клуб Бонусы: 45.00",
+                   "Списано бонусов 25.00", "Оплачено бонусами: 25.00", "Чай 90,00"])
+        self.assertEqual(r.items, [Item("Чай", 9000)])
+        self.assertIsNone(r.total)
+
+    def test_no_gross_or_bonus_payment_as_amount_due_after_redemption(self):
+        for detail in ("Списание бонусов 20.00", "Скидка: 20.00", "Оплачено баллами: 20.00"):
+            with self.subTest(detail=detail):
+                lines = ["Сок 150.00", "Всего 150.00", detail]
+                self.assertEqual(totals(lines), (1, None))
+                self.assertEqual(totals(lines + ["К оплате:"]), (1, None))
+                self.assertEqual(totals(lines + ["Оплачено картой 130.00"]), (1, 13000))
+                self.assertEqual(totals(lines + ["Итого: 130.00"]), (1, 13000))
 
     def test_stray_tax_note_and_free_item(self):
         r = parse(["Вода 0.00*3 шт. =0.00", "НДС не облагается",

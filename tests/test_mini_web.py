@@ -21,6 +21,7 @@ from receiptbot.currency import Quote
 from receiptbot.fx import NoRate, prepare_currency
 from receiptbot.ledger import Ledger
 from receiptbot.mini import Mini
+from receiptbot.parser import parse
 from receiptbot.types import Item, Receipt
 
 
@@ -453,6 +454,32 @@ class MiniWebTest(IsolatedAsyncioTestCase):
         self.assertEqual(list(self.bot.drafts), [(CHAT, draft["id"])])
         self.telegram.send_message.assert_awaited_once()
         self.assertEqual(self.ledger.debts(CHAT), [])
+
+    async def test_discounted_scan_to_individual_votes_then_net_debt(self):
+        self.bot.scanner.scan.return_value = parse([
+            "Блюдо Кол-во Сумма", "Салат 1.00 240.00", "Чай 1.00 160.00",
+            "Всего: 400.00", "Клуб БОНУСЫ -50.00", "Предоплата", "Клуб Бонус 50.00 0.00",
+            "Итого к оплате: 350.00", "Рубли 350.00"])
+        upload = {**self.selected(), "Content-Type": "image/jpeg"}
+        async with self.client.post("/scan", headers=upload, data=jpeg()) as response:
+            self.assertEqual(response.status, 200, await response.text())
+            draft, = (await response.json())["drafts"]
+        self.assertTrue(draft["pendingCurrency"])
+        self.assertEqual(draft["discount"], 5000)
+        mid = draft["id"]
+        data = await self.api(dict(action="currency", id=mid, currency="RUB", revision=draft["revision"]))
+        draft, = data["drafts"]
+        self.assertTrue(draft["byItem"] and draft["canAssign"])
+        self.assertEqual([(i["title"], i["gross"], i["amount"]) for i in draft["items"]],
+                         [("Салат", 24000, 21000), ("Чай", 16000, 14000)])
+        for index, person in enumerate([OWNER, FRIEND]):
+            data = await self.api(dict(action="claim", id=mid, revision=draft["revision"], index=index, people=[person]))
+            draft, = data["drafts"]
+        self.assertEqual(draft["shares"], {str(OWNER): 21000, str(FRIEND): 14000})
+        data = await self.api(dict(action="review", id=mid, revision=draft["revision"]))
+        self.assertEqual(self.ledger.debts(CHAT), [])
+        await self.api(dict(action="save", id=mid, revision=data["drafts"][0]["revision"]))
+        self.assertEqual(self.ledger.debts(CHAT), [(FRIEND, OWNER, 14000)])
 
     async def test_uploaded_mime_must_match_image_and_membership_must_survive_ocr(self):
         data = jpeg()

@@ -27,10 +27,13 @@ class Receipt:
     qr_total: int | None = None
     receipt_id: str | None = None
     skipped: tuple[str, ...] = ()
+    # Items retain their printed prices. Allocate a verified bill-wide
+    # reduction only after splitting quantities into individual portions.
+    discount: int = 0
 
     @property
     def subtotal(self) -> int:
-        return sum(item.amount for item in self.items)
+        return sum(item.amount for item in self.items) - self.discount
 
     @property
     def effective_total(self) -> int | None:

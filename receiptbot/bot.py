@@ -102,22 +102,23 @@ class Draft:
 
     def __post_init__(self):
         self.items = list(self.receipt.items)
+        self.discount = self.receipt.discount
         self.skipped = list(self.receipt.skipped)
         self.total = self.receipt.effective_total
         if self.total is not None and self.total <= 0:
             self.total = None
         self.people.add(self.owner)
-        self.options = portions(self.items)
+        self.options = portions(self.items, self.discount)
         self.by_item = not self.private and self.can_assign
 
     @property
     def subtotal(self):
-        return sum(item.amount for item in self.items)
+        return sum(item.amount for item in self.items) - self.discount
 
     @property
     def can_assign(self):
         return (self.expense_name is None and self.total is not None and self.subtotal == self.total
-                and all(i.amount >= 0 for i in self.items))
+                and self.discount >= 0 and all(i.amount >= 0 for i in self.items))
 
     @property
     def unclaimed(self):
@@ -208,7 +209,7 @@ class Draft:
             self.page = max(0, row) // PAGE if self.private else 0
         else:
             raise ValueError(EDIT)
-        self.options = portions(self.items)
+        self.options = portions(self.items, self.discount)
         if self.can_assign:
             self.skipped.clear()
         self.claims.clear()
@@ -269,6 +270,11 @@ class Draft:
     def receipt_checks(self):
         """Refer to the original row numbers, even when a quantity expands into portions."""
         lines = []
+        if self.discount:
+            lines.append(f"Скидка или бонусы · −{money(self.discount, self.currency)}. "
+                         "При делении по позициям вычет распределяется пропорционально их стоимости.")
+            if not self.shared_to:
+                lines.append("Для /item укажите сумму строки до общей скидки.")
         if self.total:
             source = "QR" if self.receipt.qr_total else "текст"
             if self.total != self.receipt.effective_total:
@@ -302,7 +308,8 @@ class Draft:
             lines.append(item_line(i, item, width=100))
         if not n:
             lines.append("Позиции не найдены. Попробуй прислать более чёткое фото.")
-        lines.extend(["", f"Сумма позиций {money(self.subtotal)}"])
+        label = "Сумма позиций после вычета" if self.discount else "Сумма позиций"
+        lines.extend(["", f"{label} {money(self.subtotal)}"])
         for label, amount in (("Итог из текста", self.receipt.total),
                               ("Итог по фискальному QR", self.receipt.qr_total)):
             lines.append(f"{label} · {money(amount) if amount is not None else 'не найден'}")
@@ -644,7 +651,7 @@ class Bot:
         """Publish only a checked list after an explicit destination choice."""
         if chat not in draft.destinations or chat not in self.allowed or chat >= 0:
             raise ValueError("Сначала выбери подключённую группу.")
-        group = Draft(user.id, draft.token, Receipt(list(draft.items), draft.total))
+        group = Draft(user.id, draft.token, Receipt(list(draft.items), draft.total, discount=draft.discount))
         prepare_currency(group, self.ledger.currency(chat), draft.occurred_at)
         if self.mini and self.mini.enabled(chat):
             self.mini.attach(group, chat)
