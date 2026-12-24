@@ -2,6 +2,7 @@
 import asyncio
 import hmac
 import json
+import sqlite3
 from decimal import Decimal
 from io import BytesIO
 from itertools import count
@@ -224,90 +225,121 @@ class MiniWebTest(IsolatedAsyncioTestCase):
             self.assertNotIn(TITLES[chat], json.dumps(result, ensure_ascii=False))
             self.assertNotIn(OWNER, self.ledger.members(chat))
 
-    async def test_same_message_and_receipt_ids_keep_photos_votes_and_debts_separate(self):
+    def assert_quiet(self):
+        self.telegram.send_message.assert_not_awaited()
+        self.telegram.edit_message_text.assert_not_awaited()
+        self.telegram.delete_messages.assert_not_awaited()
+
+    async def test_chat_command_intent_only_opens_once_in_owners_group(self):
         self.bot.allowed.add(TRIP)
-        # Two captures of one fiscal receipt, each shared in a different group.
+        launch = dict(action="state", open=True)
+        mini = self.bot.mini
+        mini.start_here(CHAT, OWNER, entry="expense")
+        for result in (await self.api({"action": "state"}),
+                       await self.api(launch, user=FRIEND),
+                       await self.api(launch, chat=TRIP)):
+            self.assertNotIn("entry", result)
+        self.assertEqual((await self.api(launch))["entry"], "expense")
+        self.assertNotIn("entry", await self.api(launch))
+        draft = Draft(OWNER, "expense:unique", Receipt([], 6000), expense_name="Ужин")
+        prepare_currency(draft, "RUB", 5001)
+        ticket = mini.start_here(CHAT, OWNER, entry="scanning")
+        self.assertNotIn("scanning", await self.api(launch, user=FRIEND))
+        self.assertNotIn("scanning", await self.api(launch, chat=TRIP))
+        waiting = await self.api(launch)
+        self.assertTrue(waiting["scanning"])
+        self.assertEqual(waiting["entry"], "check")
+        mini.stage_from_chat(CHAT, draft, ticket=ticket)
+        self.assertIsNone((await self.api(launch, user=FRIEND))["focus"])
+        self.assertIsNone((await self.api(launch, chat=TRIP))["focus"])
+        result = await self.api(launch)
+        self.assertEqual(result["focus"], result["drafts"][0]["id"])
+        self.assertIsNone((await self.api(launch))["focus"])
+        self.assert_quiet()
+
+    async def scan(self, data, *, chat=CHAT, user=OWNER):
+        upload = {**self.selected(user=user, chat=chat), "Content-Type": "image/jpeg"}
+        async with self.client.post("/scan", headers=upload, data=data) as response:
+            self.assertEqual(response.status, 200, await response.text())
+            return await response.json()
+
+    async def test_same_receipt_in_two_groups_keeps_photos_assignments_and_debts_separate(self):
+        self.bot.allowed.add(TRIP)
         self.bot.scanner.scan.return_value = Receipt([Item("Чай", 12500)], 12500, receipt_id="same")
         photos = {CHAT: jpeg("white"), TRIP: jpeg("gray")}
+        ids = {}
         for chat, data in photos.items():
-            upload = {**self.selected(chat=chat), "Content-Type": "image/jpeg"}
-            async with self.client.post("/scan", headers=upload, data=data) as response:
-                self.assertEqual(response.status, 200, await response.text())
-                state = await response.json()
-                self.assertEqual(state["groupKey"], self.bot.mini.key(chat))
-                self.assertEqual(state["focus"], 100)
-        self.assertEqual(set(self.bot.drafts), {(CHAT, 100), (TRIP, 100)})
-        view = self.bot.drafts[CHAT, 100].app_url.split("=")[-1]
+            state = await self.scan(data, chat=chat)
+            self.assertEqual(state["groupKey"], self.bot.mini.key(chat))
+            draft, = state["drafts"]
+            self.assertEqual(state["focus"], draft["id"])
+            ids[chat] = draft["id"]
+        self.assertEqual(set(self.bot.drafts), set(ids.items()))
+        view = self.bot.drafts[CHAT, ids[CHAT]].app_url.split("=")[-1]
         first = await self.api({"action": "state"}, chat=None, launch=view)
-        self.assertEqual((first["groupKey"], first["focus"]), (self.bot.mini.key(CHAT), 100))
+        self.assertEqual((first["groupKey"], first["focus"]), (self.bot.mini.key(CHAT), ids[CHAT]))
         for chat, data in photos.items():
             switched = await self.api({"action": "state"}, chat=chat, launch=view)
             self.assertEqual(switched["groupKey"], self.bot.mini.key(chat))
             self.assertIsNone(switched["focus"])
             h = self.selected(chat=chat, launch=view)
-            async with self.client.post("/photo", headers=h, json={"id": 100}) as response:
+            async with self.client.post("/photo", headers=h, json={"id": ids[chat]}) as response:
                 self.assertEqual(response.status, 200)
                 self.assertEqual(await response.read(), data)
         forbidden = self.selected(user=FRIEND, chat=TRIP, launch=view)
-        async with self.client.post("/photo", headers=forbidden, json={"id": 100}) as response:
+        async with self.client.post("/photo", headers=forbidden, json={"id": ids[TRIP]}) as response:
             self.assertEqual(response.status, 403)
-        choose = dict(action="currency", id=100, revision=0, currency="RUB")
-        await self.api(choose, user=FRIEND, status=400)
-        await self.api(dict(action="claim", id=100, revision=0, index=0, people=[FRIEND]), status=400)
+        choose = dict(action="currency", revision=0, currency="RUB")
+        await self.api(dict(choose, id=ids[CHAT]), user=FRIEND, status=409)
+        await self.api(dict(action="claim", id=ids[CHAT], revision=0, index=0, people=[FRIEND]), status=400)
         for chat in (TRIP, CHAT):
-            self.assertTrue(self.bot.drafts[chat, 100].pending_currency)
-            selected = await self.api(choose, chat=chat, launch=view)
+            self.assertTrue(self.bot.drafts[chat, ids[chat]].pending_currency)
+            selected = await self.api(dict(choose, id=ids[chat]), chat=chat, launch=view)
             self.assertFalse(selected["drafts"][0]["pendingCurrency"])
-        claim = dict(action="claim", id=100, revision=1, index=0, people=[FRIEND])
-        await self.api(claim, chat=TRIP, launch=view, status=400)
-        await self.api({**claim, "people": [GUEST]}, chat=TRIP, launch=view)
-        self.assertEqual(self.bot.drafts[CHAT, 100].claims, {})
-        self.assertEqual(self.bot.drafts[TRIP, 100].claims, {0: {GUEST}})
-        self.assertEqual(self.telegram.edit_message_text.await_args.kwargs["chat_id"], TRIP)
-        await self.api(claim, chat=CHAT, launch=view)
+        claim = dict(action="claim", revision=1, index=0, people=[FRIEND])
+        await self.api(dict(claim, id=ids[TRIP]), chat=TRIP, launch=view, status=400)
+        await self.api(dict(claim, id=ids[TRIP], people=[GUEST]), chat=TRIP, launch=view)
+        self.assertEqual(self.bot.drafts[CHAT, ids[CHAT]].claims, {})
+        self.assertEqual(self.bot.drafts[TRIP, ids[TRIP]].claims, {0: {GUEST}})
+        await self.api(dict(claim, id=ids[CHAT]), chat=CHAT, launch=view)
+        self.assert_quiet()
 
         for chat, debtor in ((TRIP, GUEST), (CHAT, FRIEND)):
-            review = dict(action="review", id=100, revision=2)
-            await self.api(review, chat=chat, launch=view)
-            save = dict(action="save", id=100, revision=3)
+            save = dict(action="save", id=ids[chat], revision=2)
             done = await self.api(save, chat=chat, launch=view)
             self.assertEqual(done["debts"], [{"from": debtor, "to": OWNER, "amount": 12500}])
             self.assertEqual(len(done["history"]), 1)
             await self.api(save, chat=chat, launch=view, status=409)
             if chat == TRIP:
                 self.assertEqual(self.ledger.debts(CHAT), [])
-                self.assertIn((CHAT, 100), self.bot.drafts)
+                self.assertIn((CHAT, ids[CHAT]), self.bot.drafts)
+        self.assertEqual([call.args[0] for call in self.telegram.send_message.await_args_list], [TRIP, CHAT])
+        self.telegram.edit_message_text.assert_not_awaited()
         settle = {"action": "settle", "from": FRIEND, "version": self.ledger.version(CHAT)}
         await self.api(settle, chat=TRIP, launch=view, status=409)
         await self.api(settle, chat=CHAT, launch=view)
         self.assertEqual(self.ledger.debts(CHAT), [])
         self.assertEqual(self.ledger.debts(TRIP), [(GUEST, OWNER, 12500)])
 
-    async def test_share_review_save_and_settle_once(self):
+    async def test_confirm_without_review_sends_one_final_message_and_settles_once(self):
         opened = await self.api({"action": "state"}, chat=None)
         self.assertEqual(opened["me"], OWNER)
         self.assertEqual(opened["groupKey"], self.bot.mini.key(CHAT))
         self.assertIn({"id": OWNER, "name": "Маша"}, opened["people"])
         expense = await self.api(EXPENSE)
         draft, = expense["drafts"]
+        self.assertIs(type(draft["id"]), int)
+        self.assertGreater(draft["id"], 0)
         self.assertEqual(expense["focus"], draft["id"])
         self.assertIn((CHAT, draft["id"]), self.bot.drafts)
         self.assertEqual(draft["shares"], {"10": 5001, "20": 5000})
         duplicate = await self.api(EXPENSE)
         self.assertEqual(duplicate["focus"], draft["id"])
-        self.telegram.send_message.assert_awaited_once()
-        review = dict(action="review", id=draft["id"], revision=draft["revision"])
-        await self.api(review, user=FRIEND, status=400)
-        result = await self.api(review)
-        self.assertTrue(result["drafts"][0]["reviewing"])
-        await self.api(review, status=409)
+        save = dict(action="save", id=draft["id"], revision=draft["revision"])
+        await self.api(save, user=FRIEND, status=409)
         self.assertEqual(self.ledger.debts(CHAT), [])
-        save = dict(action="save", id=draft["id"], revision=result["drafts"][0]["revision"])
-        await self.api(save, user=FRIEND, status=400)
-        self.assertEqual(self.ledger.debts(CHAT), [])
-        self.telegram.edit_message_text.side_effect = TelegramError("temporary failure")
+        self.assert_quiet()
         result = await self.api(save)
-        self.assertIn("notice", result)
         self.assertEqual(result["drafts"], [])
         self.assertEqual(result["history"][0]["title"], EXPENSE["title"])
         self.assertEqual(result["debts"], [{"from": FRIEND, "to": OWNER, "amount": 5000}])
@@ -315,7 +347,14 @@ class MiniWebTest(IsolatedAsyncioTestCase):
         await self.api(EXPENSE, status=409)
         self.assertEqual(len(self.ledger.recent_events(CHAT)), 1)
         self.assertEqual(self.ledger.debts(CHAT), [(FRIEND, OWNER, 5000)])
-        self.assertTrue(self.telegram.edit_message_text.await_count)
+        self.telegram.send_message.assert_awaited_once()
+        message = self.telegram.send_message.await_args
+        self.assertEqual(message.args[0], CHAT)
+        self.assertIn(EXPENSE["title"], message.args[1])
+        self.assertIn("#деньги", message.args[1])
+        self.assertIn(NAMES[FRIEND], message.args[1])
+        self.assertIsNone(message.kwargs.get("reply_markup"))
+        self.telegram.edit_message_text.assert_not_awaited()
         settle = {"action": "settle", "from": FRIEND, "version": result["version"]}
         await self.api(settle, user=FRIEND, status=409)
         paid = await self.api(settle)
@@ -323,6 +362,102 @@ class MiniWebTest(IsolatedAsyncioTestCase):
         self.assertTrue(paid["history"][0]["payment"])
         await self.api(settle, status=409)
         self.assertEqual(len(self.ledger.recent_events(CHAT)), 2)
+
+    async def test_summary_tracking_failure_does_not_fail_an_already_saved_expense(self):
+        draft, = (await self.api(EXPENSE))["drafts"]
+        save = dict(action="save", id=draft["id"], revision=draft["revision"])
+        with patch.object(self.ledger, "remember_announcements", side_effect=sqlite3.OperationalError()):
+            result = await self.api(save)
+        self.assertIn("Расход учтён", result["notice"])
+        self.assertEqual(len(result["history"]), 1)
+        self.assertEqual(self.ledger.debts(CHAT), [(FRIEND, OWNER, 5000)])
+        await self.api(save, status=409)
+        self.telegram.send_message.assert_awaited_once()
+
+    async def test_telegram_failure_cannot_undo_or_duplicate_a_confirmed_expense(self):
+        draft, = (await self.api(EXPENSE))["drafts"]
+        self.assert_quiet()
+        self.telegram.send_message.side_effect = TelegramError("temporary failure")
+        save = dict(action="save", id=draft["id"], revision=draft["revision"])
+        result = await self.api(save)
+        self.assertIn("notice", result)
+        self.assertEqual(result["drafts"], [])
+        self.assertEqual(self.ledger.debts(CHAT), [(FRIEND, OWNER, 5000)])
+        await self.api(save, status=409)
+        await self.api(EXPENSE, status=409)
+        self.assertEqual(len(self.ledger.recent_events(CHAT)), 1)
+        self.telegram.send_message.assert_awaited_once()
+        self.telegram.edit_message_text.assert_not_awaited()
+
+    async def test_draft_is_invisible_to_others_even_with_id_and_launch_link(self):
+        draft, = (await self.api(EXPENSE))["drafts"]
+        view = self.bot.drafts[CHAT, draft["id"]].app_url.split("=")[-1]
+        other = await self.api({"action": "state"}, chat=None, user=FRIEND, launch=view)
+        self.assertEqual((other["drafts"], other["focus"]), ([], None))
+        self.assertNotIn(EXPENSE["title"], json.dumps(other, ensure_ascii=False))
+        for action in ("claim", "mode", "currency", "edit", "save", "cancel", "participants", "quote"):
+            with self.subTest(action=action):
+                request = dict(action=action, revision=draft["revision"], currency="RUB", people=[FRIEND])
+                forbidden = await self.api(dict(request, id=draft["id"]), user=FRIEND, status=409)
+                missing = await self.api(dict(request, id=draft["id"] + 1), user=FRIEND, status=409)
+                self.assertEqual(forbidden, missing)
+        self.assertEqual((await self.api({"action": "state"}))["drafts"], [draft])
+        self.assert_quiet()
+
+    async def test_only_payer_can_delete_in_original_group_and_current_version(self):
+        self.bot.allowed.add(TRIP)
+        draft, = (await self.api(EXPENSE))["drafts"]
+        done = await self.api(dict(action="save", id=draft["id"], revision=draft["revision"]))
+        event, = done["history"]
+        self.assertTrue(event["canDelete"])
+        friend = await self.api({"action": "state"}, user=FRIEND)
+        self.assertFalse(friend["history"][0]["canDelete"])
+        delete = dict(action="deleteExpense", id=event["id"], version=done["version"])
+        await self.api(delete, user=FRIEND, status=409)
+        await self.api(dict(delete, version=self.ledger.version(TRIP)), chat=TRIP, status=409)
+        await self.api(dict(delete, version=done["version"] - 1), status=409)
+        self.telegram.delete_messages.assert_not_awaited()
+        self.assertEqual(self.ledger.debts(CHAT), [(FRIEND, OWNER, 5000)])
+        announcements = self.ledger.announcement_ids(CHAT, event["id"], self.telegram.id)
+        self.assertEqual(len(announcements), 1)
+        removed = await self.api(delete)
+        self.assertEqual((removed["history"], removed["debts"]), ([], []))
+        self.assertGreater(removed["version"], done["version"])
+        await self.api(dict(delete, version=removed["version"]), status=409)
+        self.telegram.send_message.assert_awaited_once()
+        self.telegram.delete_messages.assert_awaited_once_with(chat_id=CHAT, message_ids=announcements)
+
+    async def test_delete_sticks_even_if_telegram_cannot_remove_the_old_summary(self):
+        draft, = (await self.api(EXPENSE))["drafts"]
+        done = await self.api(dict(action="save", id=draft["id"], revision=draft["revision"]))
+        self.telegram.delete_messages.side_effect = Forbidden("message cannot be deleted")
+        delete = dict(action="deleteExpense", id=done["history"][0]["id"], version=done["version"])
+        removed = await self.api(delete)
+        self.assertIn("notice", removed)
+        self.assertEqual((removed["history"], removed["debts"]), ([], []))
+        await self.api(delete, status=409)
+        self.telegram.delete_messages.assert_awaited_once()
+        self.telegram.send_message.assert_awaited_once()
+
+    async def test_deleting_a_repaid_receipt_keeps_the_payment_and_updates_debts(self):
+        receipt = dict(action="manual", total=600, items=[dict(title="Сок", amount=600)], nonce=EXPENSE["nonce"])
+        draft, = (await self.api(receipt))["drafts"]
+        claim = dict(action="claim", id=draft["id"], revision=draft["revision"], index=0, people=[FRIEND])
+        await self.api(dict(action="save", id=draft["id"], revision=draft["revision"]), status=400)
+        assigned = await self.api(claim)
+        self.assert_quiet()
+        done = await self.api(dict(action="save", id=draft["id"], revision=assigned["drafts"][0]["revision"]))
+        paid = await self.api({"action": "settle", "from": FRIEND, "version": done["version"]})
+        payment, bill = paid["history"]
+        self.assertFalse(payment["canDelete"])
+        self.assertTrue(bill["canDelete"])
+        delete = dict(action="deleteExpense", id=bill["id"], version=paid["version"])
+        await self.api(dict(delete, id=payment["id"]), user=FRIEND, status=409)
+        await self.api(dict(delete, version=done["version"]), status=409)
+        removed = await self.api(delete)
+        self.assertEqual(removed["history"], [payment])
+        self.assertEqual(removed["debts"], [{"from": OWNER, "to": FRIEND, "amount": 600}])
+        self.telegram.send_message.assert_awaited_once()
 
     async def test_fx_group_admin_and_legacy_requests(self):
         switch = dict(action="setCurrency", currency="JPY")
@@ -336,8 +471,16 @@ class MiniWebTest(IsolatedAsyncioTestCase):
             return member
 
         self.telegram.get_chat_member.side_effect = admin
+        await self.api({"action": "state"})
+        hidden, = (await self.api(EXPENSE, user=FRIEND))["drafts"]
+        admin_view = await self.api({"action": "state"})
+        self.assertEqual(admin_view["drafts"], [])
+        self.assertTrue(admin_view["currencyLocked"])
+        await self.api(switch, status=400)
+        await self.api(dict(action="cancel", id=hidden["id"], revision=hidden["revision"]), user=FRIEND)
         state = await self.api(switch)
         self.assertTrue(state["canSetCurrency"])
+        self.assertFalse(state["currencyLocked"])
         self.assertEqual(state["groupCurrency"], "JPY")
         self.assertEqual(state["currencies"]["JPY"], 0)
         self.assertEqual(self.ledger.currency(TRIP), "RUB")
@@ -347,15 +490,17 @@ class MiniWebTest(IsolatedAsyncioTestCase):
         state = await self.api(request)
         switch["currency"] = "EUR"
         await self.api(switch, status=400)
-        rev = state["drafts"][0]["revision"]
-        await self.api(dict(action="review", id=100, revision=rev))
-        done = await self.api(dict(action="save", id=100, revision=rev + 1))
+        draft, = state["drafts"]
+        done = await self.api(dict(action="save", id=draft["id"], revision=draft["revision"]))
         self.assertEqual(done["debts"][0]["amount"], 50)
         await self.api(switch, status=400)
         await self.api(dict(action="settle", **{"from": FRIEND}, version=done["version"]))
         state = await self.api(switch)
         self.assertEqual(state["groupCurrency"], "EUR")
         self.assertEqual([e["groupCurrency"] for e in state["history"]], ["JPY", "JPY"])
+        self.assertFalse(any(e["canDelete"] for e in state["history"]))
+        await self.api(dict(action="deleteExpense", id=done["history"][0]["id"], version=state["version"]),
+                       status=409)
 
     async def test_fx_chat_to_mini_quote_pinned_at_purchase_time_and_shared_once(self):
         draft = Draft(OWNER, "expense:unique", Receipt([], 6000), expense_name="Ужин")
@@ -374,18 +519,19 @@ class MiniWebTest(IsolatedAsyncioTestCase):
             self.assertEqual(preview["convertedTotal"], 534738)
             self.assertEqual(preview["groupKey"], initial["groupKey"])
         with patch("receiptbot.fx.get_quote", return_value=quote) as lookup:
-            await self.api(dict(data, action="currency"), user=FRIEND, status=400)
+            await self.api(dict(data, action="currency"), user=FRIEND, status=409)
             selected = await self.api(dict(data, action="currency", rate="0.01", convertedTotal=1))
             lookup.assert_awaited_once_with("EUR", "RUB", 4501)
         self.assertEqual(selected["drafts"][0]["rate"], "89.123")
         self.assertEqual(selected["drafts"][0]["occurredAt"], 4501)
-        self.assertIn("EUR", self.telegram.edit_message_text.await_args.args[0])
-        self.telegram.send_message.assert_not_awaited()
         await self.api(dict(data, action="currency"), status=409)
         await self.api(dict(action="participants", id=100, revision=1, people=[OWNER, FRIEND]))
-        await self.api(dict(action="review", id=100, revision=2))
-        await self.api(dict(action="currency", id=100, revision=3, currency="RUB"), status=400)
-        result = await self.api(dict(action="save", id=100, revision=3))
+        await self.api(dict(action="save", id=100, revision=1), status=409)
+        self.assert_quiet()
+        result = await self.api(dict(action="save", id=100, revision=2))
+        self.telegram.send_message.assert_awaited_once()
+        self.assertIn("EUR", self.telegram.send_message.await_args.args[1])
+        await self.api(dict(action="currency", id=100, revision=2, currency="RUB"), status=409)
         self.assertEqual(result["debts"], [{"from": FRIEND, "to": OWNER, "amount": 267369}])
         record, = result["history"]
         self.assertEqual((record["originalTotal"], record["amount"]), (6000, 534738))
@@ -405,14 +551,14 @@ class MiniWebTest(IsolatedAsyncioTestCase):
             self.assertTrue(d["pendingCurrency"])
             self.assertEqual(d["people"], [OWNER, FRIEND])
             self.assertEqual(data["history"], [])
-            await self.api(dict(action="review", id=100, revision=0), status=400)
-            await self.api(dict(action="currency", id=100, currency="EUR", revision=0), status=400)
+            await self.api(dict(action="save", id=d["id"], revision=0), status=400)
+            await self.api(dict(action="currency", id=d["id"], currency="EUR", revision=0), status=400)
         q = Quote("EUR", "RUB", Decimal("90"), 5000, 3600, "test")
         with patch("receiptbot.fx.get_quote", return_value=q):
-            data = await self.api(dict(action="currency", id=100, currency="EUR", revision=0))
+            data = await self.api(dict(action="currency", id=d["id"], currency="EUR", revision=0))
         self.assertEqual(data["drafts"][0]["convertedShares"], {"10": 450045, "20": 450045})
         self.assertEqual(data["debts"], [])
-        self.telegram.send_message.assert_awaited_once()
+        self.assert_quiet()
 
     async def test_fx_slow_request_cannot_overwrite_another_choice(self):
         draft = Draft(OWNER, "key", Receipt([Item("Чай", 200)], 200))
@@ -428,42 +574,73 @@ class MiniWebTest(IsolatedAsyncioTestCase):
         self.assertTrue(draft.pending_currency)
         self.telegram.edit_message_text.assert_not_awaited()
 
-    async def test_jpeg_scan_returns_one_ballot_and_protected_photo(self):
+    async def test_jpeg_scan_returns_one_private_draft_and_protected_photo(self):
         data = jpeg()
         self.bot.scanner.scan.return_value = Receipt([Item("Чай", 12500)], 12500, receipt_id="test-id")
-        upload = {**self.selected(), "Content-Type": "image/jpeg"}
-        async with self.client.post("/scan", headers=upload, data=data) as response:
-            self.assertEqual(response.status, 200, await response.text())
-            result = await response.json()
+        result = await self.scan(data)
         self.bot.scanner.scan.assert_called_once()
         draft, = result["drafts"]
         self.assertTrue(draft["photo"])
         self.assertEqual(result["focus"], draft["id"])
         self.assertEqual(draft["items"][0]["title"], "Чай")
         payload = {"id": draft["id"]}
-        async with self.client.post("/photo", headers=self.selected(FRIEND), json=payload) as response:
+        async with self.client.post("/photo", headers=self.selected(), json=payload) as response:
             self.assertEqual(response.status, 200)
             self.assertEqual(response.content_type, "image/jpeg")
             with Image.open(BytesIO(await response.read())) as photo:
                 self.assertEqual(photo.size, (480, 640))
+        async with self.client.post("/photo", headers=self.selected(FRIEND), json=payload) as response:
+            self.assertEqual(response.status, 409)
+            self.assertEqual(response.content_type, "application/json")
         async with self.client.post("/photo", headers=self.selected(FORMER), json=payload) as response:
             self.assertEqual(response.status, 403)
-        async with self.client.post("/scan", headers=upload, data=data) as response:
-            self.assertEqual(response.status, 200, await response.text())
-            self.assertEqual((await response.json())["focus"], draft["id"])
+        self.assertEqual((await self.scan(data))["focus"], draft["id"])
         self.assertEqual(list(self.bot.drafts), [(CHAT, draft["id"])])
-        self.telegram.send_message.assert_awaited_once()
+        self.assert_quiet()
         self.assertEqual(self.ledger.debts(CHAT), [])
 
-    async def test_discounted_scan_to_individual_votes_then_net_debt(self):
+    async def test_duplicate_scan_by_another_payer_is_private_and_can_only_be_booked_once(self):
+        self.bot.scanner.scan.return_value = Receipt([Item("Чай", 12500)], 12500, receipt_id="same")
+        saves = {}
+        for payer, other in ((OWNER, FRIEND), (FRIEND, OWNER)):
+            draft, = (await self.scan(jpeg(), user=payer))["drafts"]
+            self.assertEqual(draft["owner"], payer)
+            choice = dict(action="currency", id=draft["id"], currency="RUB", revision=draft["revision"])
+            chosen = await self.api(choice, user=payer)
+            claim = dict(action="claim", id=draft["id"], index=0, people=[other],
+                         revision=chosen["drafts"][0]["revision"])
+            assigned = await self.api(claim, user=payer)
+            saves[payer] = dict(action="save", id=draft["id"], revision=assigned["drafts"][0]["revision"])
+        self.assertNotEqual(saves[OWNER]["id"], saves[FRIEND]["id"])
+        self.assert_quiet()
+        done = await self.api(saves[OWNER])
+        await self.api(saves[FRIEND], user=FRIEND, status=409)
+        self.assertEqual(self.ledger.debts(CHAT), [(FRIEND, OWNER, 12500)])
+        self.assertEqual((await self.api({"action": "state"}, user=FRIEND))["drafts"], [])
+        await self.api(dict(action="deleteExpense", id=done["history"][0]["id"], version=done["version"]))
+        # A new scan is an explicit new draft. Neither old save request can revive the bill.
+        fresh, = (await self.scan(jpeg()))["drafts"]
+        for payer, stale in saves.items():
+            self.assertNotEqual(fresh["id"], stale["id"])
+            await self.api(stale, user=payer, status=409)
+        self.assertEqual(self.ledger.debts(CHAT), [])
+        self.telegram.send_message.assert_awaited_once()
+
+    async def test_receipt_without_transfers_closes_silently(self):
+        manual = dict(action="manual", total=600, items=[dict(title="Сок", amount=600)], nonce=EXPENSE["nonce"])
+        draft, = (await self.api(manual))["drafts"]
+        choice = dict(action="claim", id=draft["id"], revision=draft["revision"], index=0, people=[OWNER])
+        assigned = await self.api(choice)
+        done = await self.api(dict(action="save", id=draft["id"], revision=assigned["drafts"][0]["revision"]))
+        self.assertEqual((done["drafts"], done["history"], done["debts"]), ([], [], []))
+        self.assert_quiet()
+
+    async def test_discounted_scan_to_owner_assignment_and_net_debt(self):
         self.bot.scanner.scan.return_value = parse([
             "Блюдо Кол-во Сумма", "Салат 1.00 240.00", "Чай 1.00 160.00",
             "Всего: 400.00", "Клуб БОНУСЫ -50.00", "Предоплата", "Клуб Бонус 50.00 0.00",
             "Итого к оплате: 350.00", "Рубли 350.00"])
-        upload = {**self.selected(), "Content-Type": "image/jpeg"}
-        async with self.client.post("/scan", headers=upload, data=jpeg()) as response:
-            self.assertEqual(response.status, 200, await response.text())
-            draft, = (await response.json())["drafts"]
+        draft, = (await self.scan(jpeg()))["drafts"]
         self.assertTrue(draft["pendingCurrency"])
         self.assertEqual(draft["discount"], 5000)
         mid = draft["id"]
@@ -476,10 +653,11 @@ class MiniWebTest(IsolatedAsyncioTestCase):
             data = await self.api(dict(action="claim", id=mid, revision=draft["revision"], index=index, people=[person]))
             draft, = data["drafts"]
         self.assertEqual(draft["shares"], {str(OWNER): 21000, str(FRIEND): 14000})
-        data = await self.api(dict(action="review", id=mid, revision=draft["revision"]))
+        self.assert_quiet()
         self.assertEqual(self.ledger.debts(CHAT), [])
-        await self.api(dict(action="save", id=mid, revision=data["drafts"][0]["revision"]))
+        await self.api(dict(action="save", id=mid, revision=draft["revision"]))
         self.assertEqual(self.ledger.debts(CHAT), [(FRIEND, OWNER, 14000)])
+        self.telegram.send_message.assert_awaited_once()
 
     async def test_uploaded_mime_must_match_image_and_membership_must_survive_ocr(self):
         data = jpeg()
@@ -497,7 +675,7 @@ class MiniWebTest(IsolatedAsyncioTestCase):
         self.telegram.send_message.assert_not_awaited()
         self.assertFalse(self.bot.drafts)
 
-    async def test_telegram_draft_link_photo_claim_and_conflict_with_chat_vote(self):
+    async def test_telegram_draft_link_photo_claim_edit_conflict_and_silent_cancel(self):
         draft = Draft(OWNER, "secret", Receipt([Item("Чай", 12500)], 12500), photo_file_id="secret-file")
         self.bot.drafts[CHAT, 123] = draft
         self.bot.mini.attach(draft, CHAT)
@@ -510,12 +688,16 @@ class MiniWebTest(IsolatedAsyncioTestCase):
         data = jpeg()
         file = SimpleNamespace(file_size=len(data), download_as_bytearray=AsyncMock(return_value=bytearray(data)))
         self.telegram.get_file = AsyncMock(return_value=file)
+        async with self.client.post("/photo", headers=self.selected(FRIEND), json={"id": 123}) as response:
+            self.assertEqual(response.status, 409)
+        self.telegram.get_file.assert_not_awaited()
         async with self.client.post("/photo", headers=launch, json={"id": 123}) as response:
             self.assertEqual(response.status, 200)
             self.assertEqual(await response.read(), data)
             self.assertIn("no-store", response.headers.get("Cache-Control", ""))
         claim = dict(action="claim", id=123, revision=draft.revision, index=0, people=[FRIEND])
-        draft.click("item", 0, FRIEND, self.bot.names(CHAT))
+        await self.api(dict(action="edit", id=123, revision=draft.revision, total=12500,
+                            items=[{"title": "Чай с лимоном", "amount": 12500}]))
         await self.api(claim, status=409)
         claim.update(revision=draft.revision, people=[OWNER, FRIEND])
         result = await self.api(claim)
@@ -525,3 +707,4 @@ class MiniWebTest(IsolatedAsyncioTestCase):
             self.assertEqual(response.status, 409)
         self.telegram.get_file.assert_awaited_once_with("secret-file")
         self.assertEqual(self.ledger.debts(CHAT), [])
+        self.assert_quiet()

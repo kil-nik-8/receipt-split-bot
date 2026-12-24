@@ -14,9 +14,9 @@ const denied={ok:false,status:403,json:async()=>({error:'Недоступно'})
 
 async function open({signed=true,me=2,focus=8,search='',initial,groups=choices}={}) {
   const draft={
-    id:8,revision:7,owner:1,title:'<i>Чек</i>',total:999,qr:999,photo:true,
-    reviewing:false,expense:false,canAssign:true,byItem:true,people:[1],shares:{1:999},
-    items:[{title:'<img src=x>',amount:999,people:[1]},{title:'Вода',amount:0,people:[]}]
+    id:8,revision:7,owner:me,title:'<i>Чек</i>',total:999,qr:999,photo:true,
+    expense:false,canAssign:true,byItem:true,people:[me],shares:{[me]:999},
+    items:[{title:'<img src=x>',amount:999,people:[me]},{title:'Вода',amount:0,people:[]}]
   };
   const state={
     groupCurrency:'RUB',currencies:{RUB:2,EUR:2,USD:2,JPY:0,KWD:3,THB:2},canSetCurrency:false,
@@ -94,8 +94,8 @@ test('outside Telegram no account data or network requests', async()=>{
   assert.equal(a.calls.length,0);
 });
 
-test('open one draft from Telegram, claim only your own share and escape labels',async()=>{
-  const a=await open();
+test('open a private draft from Telegram, assign a share and escape labels',async()=>{
+  const a=await open({me:1});
   const first=a.calls[0];
   assert.equal(first.headers['X-Telegram-Init-Data'],'user=signed');
   assert.equal(first.headers['X-Launch'],'native');
@@ -103,17 +103,34 @@ test('open one draft from Telegram, claim only your own share and escape labels'
   assert.equal(first.referrerPolicy,'same-origin');
   assert.equal(first.path,'/api');
   assert.match(a.stage.innerHTML,/&lt;img src=x&gt;/);
-  assert.doesNotMatch(a.stage.innerHTML,/<img|<b>Паша|<i>Чек|claim:1|dish:0|data-act="edit"/);
+  assert.doesNotMatch(a.stage.innerHTML,/<img|<b>Паша|<i>Чек|claim:1|dish:0|голосован/i);
+  await a.click('selectPerson:2');
   await a.click('claim:0');
   assert.equal(a.calls.at(-1).headers['X-Group'],groupKey);
   assert.deepEqual(a.calls.at(-1).data,{action:'claim',id:8,revision:7,index:0,people:[1,2]});
 });
 
-test('payer can assign by person or by dish, review and save are separate requests',async()=>{
+test('an unfinished chat upload shows progress only in the app until a draft is ready',async()=>{
+  const a=await open({me:1,focus:null});
+  await a.click('tab:bills');
+  a.state.scanning=true;
+  a.state.drafts=[];
+  await a.sync();
+  assert.match(a.stage.innerHTML,/Распознаю чек из чата/);
+  assert.doesNotMatch(a.stage.innerHTML,/Пока нет открытых/);
+  a.state.scanning=false;
+  a.state.drafts=[a.draft];
+  await a.sync();
+  assert.doesNotMatch(a.stage.innerHTML,/Распознаю чек из чата/);
+  await a.click('bill:8');
+  assert.match(a.stage.innerHTML,/&lt;img src=x&gt;/);
+});
+
+test('payer assigns by person or by dish and confirms on the same screen',async()=>{
   const a=await open({me:1,search:'?launch=button'});
   assert.equal(a.calls[0].headers['X-Launch'],'button');
   a.reply=({action})=>{
-    if(action==='review') a.draft.reviewing=true;
+    if(action==='claim') a.draft.shares={1:500,2:499};
     if(action==='save') a.state.drafts=[];
     a.draft.revision++;
   };
@@ -125,11 +142,83 @@ test('payer can assign by person or by dish, review and save are separate reques
   await a.click('allPeople');
   await a.click('saveDish');
   assert.deepEqual(a.calls.at(-1).data,{action:'claim',id:8,revision:8,index:0,people:[1,2]});
-  await a.click('review');
-  assert.equal(a.calls.at(-1).data.action,'review');
+  assert.match(a.stage.innerHTML,/Подтвердить расчёт/);
+  assert.match(a.stage.innerHTML,/По участникам/);
+  assert.match(a.stage.innerHTML,/4,99\s₽/);
+  assert.doesNotMatch(a.stage.innerHTML,/data-act="(review|reopen)"|голосован/i);
   await a.click('save');
-  assert.deepEqual(a.calls.at(-1).data,{action:'save',id:8,revision:10});
+  assert.deepEqual(a.calls.at(-1).data,{action:'save',id:8,revision:9});
+  assert.deepEqual(a.calls.map(c=>c.data.action),['state','claim','claim','save']);
   assert.match(a.stage.innerHTML,/Мой баланс/);
+});
+
+test('expense creation goes directly to final amounts, edits stay private and save runs once',async()=>{
+  const a=await open({me:1,focus:null});
+  await a.click('expense');
+  assert.match(a.stage.innerHTML,/Создать расчёт/);
+  assert.match(a.stage.innerHTML,/Черновик видите только вы/);
+  assert.doesNotMatch(a.stage.innerHTML,/голосован/i);
+  a.input('title','Такси');
+  a.input('amount','420');
+  await a.click('person:2');
+  a.reply=({action,title,total,people})=>{
+    if (action==='expense') {
+      Object.assign(a.draft,{expense:true,byItem:false,canAssign:false,items:[],photo:false,
+        title,total,people,qr:null,shares:{1:21000,2:21000}});
+      a.state.focus=a.draft.id;
+    } else if (action==='participants') {
+      Object.assign(a.draft,{people,shares:{2:42000},revision:8});
+    } else if(action==='save') a.state.drafts=[];
+  };
+  await a.submit();
+  assert.match(a.stage.innerHTML,/Подтверждение расхода/);
+  assert.match(a.stage.innerHTML,/210\s₽/);
+  assert.match(a.stage.innerHTML,/Подтвердить расчёт/);
+  assert.doesNotMatch(a.stage.innerHTML,/голосован|data-act="review"/i);
+  assert.doesNotMatch(a.status.textContent,/групп|голосован/i);
+  await a.click('participant:1');
+  assert.deepEqual(a.calls.at(-1).data.people,[2]);
+  assert.match(a.stage.innerHTML,/425\s₽/);
+  a.press('save');
+  a.press('save');
+  await flush();
+  assert.deepEqual(a.calls.map(c=>c.data.action),['state','expense','participants','save']);
+  assert.deepEqual(a.calls.at(-1).data,{action:'save',id:8,revision:8});
+});
+
+test('the receipt cannot be confirmed until all paid dishes are assigned',async()=>{
+  const a=await open({me:1});
+  a.draft.items[0].people=[];
+  a.draft.shares={};
+  await a.sync();
+  assert.match(a.stage.innerHTML,/Выберите участников для «&lt;img src=x&gt;»/);
+  assert.doesNotMatch(a.stage.innerHTML,/data-act="save"/);
+  a.reply=({action,people})=>{
+    if (action==='claim') {
+      a.draft.items[0].people=people;
+      a.draft.shares={2:999};
+      a.draft.revision++;
+    }
+  };
+  await a.click('selectPerson:2');
+  await a.click('claim:0');
+  assert.match(a.stage.innerHTML,/Подтвердить расчёт/);
+  assert.match(a.stage.innerHTML,/Всё готово/);
+  assert.doesNotMatch(a.stage.innerHTML,/data-act="review"/);
+  await a.click('save');
+  assert.deepEqual(a.calls.at(-1).data,{action:'save',id:8,revision:8});
+});
+
+test('another payer’s draft is never shown, even if a stale server response sets focus',async()=>{
+  const a=await open({me:1});
+  for (const byItem of [false,true]) {
+    const data={...a.state,me:2,drafts:[{...a.draft,byItem,title:'Скрытый расход'}]};
+    const other=await open({initial:json(data),search:'?launch=receipt_origin'});
+    assert.doesNotMatch(other.stage.innerHTML,/Скрытый расход|Позиции чека|data-act="(bill:|edit|photo|save|cancel|participant:|claim:)/);
+    await other.click('tab:home');
+    assert.doesNotMatch(other.stage.innerHTML,/Скрытый расход|data-act="bill:8"/);
+    assert.equal(other.calls.length,1);
+  }
 });
 
 test('editor pauses polling, pins QR total and preserves text on conflict',async()=>{
@@ -150,7 +239,7 @@ test('editor pauses polling, pins QR total and preserves text on conflict',async
   assert.doesNotMatch(a.stage.innerHTML,/Отредактировано/);
 });
 
-test('a late poll cannot overwrite a vote and simultaneous taps submit once',async()=>{
+test('a late poll cannot overwrite an assignment and simultaneous taps submit once',async()=>{
   const a=await open();
   let resolvePoll,resolveVote;
   a.reply=({action})=>new Promise(resolve=>{
@@ -223,19 +312,22 @@ test('photo flows require explicit upload consent and use same-origin endpoints'
   const image=new Blob(['receipt'],{type:'image/jpeg'});
   await a.upload(image);
   assert.equal(a.calls.length,2);
-  assert.match(a.stage.innerHTML,/отправит черновик в группу.*После выбора валюты начнётся голосование/);
+  assert.match(a.stage.innerHTML,/Фото и черновик видите только вы.*только итог после подтверждения/);
+  assert.doesNotMatch(a.stage.innerHTML,/голосован/i);
   await a.click('scan');
   assert.equal(a.calls.at(-1).path,'/scan');
   assert.equal(a.calls.at(-1).data,image);
   assert.equal(a.calls.at(-1).headers['Content-Type'],'image/jpeg');
 });
 
-test('equal split shows the whole group, but only your own participation is editable',async()=>{
-  const a=await open();
+test('equal split lets the payer choose the whole group and hides a draft once closed',async()=>{
+  const a=await open({me:1});
   Object.assign(a.draft,{byItem:false,canAssign:false,total:1500});
   await a.sync();
   assert.match(a.stage.innerHTML,/Позиции чека/);
-  assert.doesNotMatch(a.stage.innerHTML,/participant:1|setAll|data-act="(review|assign|dish|mode|edit)/);
+  assert.match(a.stage.innerHTML,/participant:1/);
+  assert.match(a.stage.innerHTML,/setAll/);
+  assert.doesNotMatch(a.stage.innerHTML,/data-act="review"/);
   await a.click('participant:2');
   assert.deepEqual(a.calls.at(-1).data,{action:'participants',id:8,revision:7,people:[1,2]});
   a.state.drafts=[];
@@ -243,7 +335,7 @@ test('equal split shows the whole group, but only your own participation is edit
   assert.match(a.stage.innerHTML,/Пока нет открытых/);
 });
 
-test('a paid line in an equal split requests confirmation and opens the same dish with the latest votes',async()=>{
+test('a paid line in an equal split requests confirmation and opens the same dish with the latest selection',async()=>{
   const a=await open({me:1});
   a.draft.byItem=false;
   await a.sync();
@@ -427,6 +519,88 @@ test('payments in history show sender and recipient, not a new expense',async()=
   assert.doesNotMatch(a.stage.innerHTML,/data-act="settle"|Доля плательщика/);
 });
 
+const ownEvent={id:8,date:1729472172,payer:1,title:'<i>Такси</i>',groupCurrency:'RUB',
+  amount:120050,shares:{1:60025,2:60025},payment:false,canDelete:true};
+async function expenseDetail(overrides={}) {
+  const a=await open({me:1,focus:null});
+  // Event and draft IDs deliberately collide to catch accidental draft deletion.
+  a.state.history=[{...ownEvent,...overrides}];
+  a.state.version=9;
+  await a.sync();
+  await a.click('tab:history');
+  await a.click('detail:8');
+  return a;
+}
+
+test('delete requires payer, real expense, active currency and an explicit permission',async()=>{
+  for (const change of [{payer:2},{payment:true,shares:{2:120050}},{canDelete:false},{canDelete:undefined},
+                        {groupCurrency:'USD',canDelete:false}]) {
+    const a=await expenseDetail(change);
+    assert.doesNotMatch(a.stage.innerHTML,/Удалить расход|data-act="deleteExpense"/);
+    if (change.groupCurrency) assert.match(a.stage.innerHTML,/верните валюту расчётов группы на USD/);
+    const count=a.calls.length;
+    a.press('deleteExpense');
+    a.press('confirm');
+    await flush();
+    assert.equal(a.calls.length,count);
+  }
+});
+
+test('the payer confirms deletion separately, then sees the new history and recalculated debts',async()=>{
+  const a=await expenseDetail(),count=a.calls.length;
+  await a.click('deleteExpense');
+  assert.match(a.stage.innerHTML,/Удалить расход «&lt;i&gt;Такси&lt;\/i&gt;» на 1\s?200,50\s₽/);
+  assert.match(a.stage.innerHTML,/Подтверждённые возвраты сохранятся.*обратный долг/);
+  assert.doesNotMatch(a.stage.innerHTML,/<i>Такси/);
+  await a.click('back');
+  await a.click('deleteExpense');
+  await a.sync();
+  assert.equal(a.calls.length,count);
+  a.reply=data=>{
+    if(data.action==='deleteExpense') {
+      a.state.history=[];
+      a.state.debts=[];
+      a.state.version++;
+    }
+  };
+  a.press('confirm');
+  a.press('confirm');
+  await flush();
+  assert.equal(a.calls.length,count+1);
+  assert.equal(a.calls.at(-1).headers['X-Group'],groupKey);
+  assert.deepEqual(a.calls.at(-1).data,{action:'deleteExpense',id:8,version:9});
+  assert.match(a.stage.innerHTML,/Событий пока нет/);
+  assert.match(a.status.textContent,/Расход удалён/);
+  await a.click('tab:balance');
+  assert.match(a.stage.innerHTML,/У вас нет долгов/);
+  await a.click('tab:bills');
+  assert.match(a.stage.innerHTML,/data-act="bill:8"/);
+});
+
+test('409 invalidates the deletion confirmation, including when a refresh fails',async()=>{
+  for (const failedRefresh of [false,true]) {
+    const a=await expenseDetail();
+    await a.click('deleteExpense');
+    a.state.version++;
+    a.reply=({action})=>{
+      if(action==='deleteExpense') return {ok:false,status:409,json:async()=>({error:'Изменено'})};
+      if(action==='state'&&failedRefresh) throw Error('Offline');
+    };
+    await a.click('confirm');
+    assert.doesNotMatch(a.stage.innerHTML,/data-act="confirm"/);
+    assert.equal(a.calls.at(-1).data.action,'state');
+    assert.equal(a.calls.filter(c=>c.data.action==='deleteExpense').length,1);
+    if(failedRefresh) assert.match(a.stage.innerHTML,/data-act="retry"/);
+    else {
+      assert.match(a.stage.innerHTML,/<h1>История/);
+      await a.click('detail:8');
+      await a.click('deleteExpense');
+      await a.click('confirm');
+      assert.deepEqual(a.calls.at(-2).data,{action:'deleteExpense',id:8,version:10});
+    }
+  }
+});
+
 test('closed deep link displays a notice instead of selecting another draft',async()=>{
   const a=await open({focus:null,search:'?launch=receipt_somerandompath12'});
   assert.match(a.status.textContent,/уже закрыт/);
@@ -450,13 +624,42 @@ function secondGroup(a) {
   return {...a.state,group:'Поездка',groupKey:otherKey,focus:null,
     people:[{id:2,name:'Лена'},{id:3,name:'Саша'}],
     debts:[{from:3,to:2,amount:12345}],
-    drafts:[{...a.draft,owner:3,title:'Ужин в горах',people:[3],shares:{3:999},
+    drafts:[{...a.draft,owner:2,title:'Ужин в горах',people:[3],shares:{3:999},
       items:[{title:'Чай',amount:999,people:[3]}]}]};
 }
 
+test('silent command opens the right Mini App view once and preserves a server notice',async()=>{
+  const a=await open({focus:null});
+  for (const [entry,screen] of [['expense',/Новый расход/],['check',/Сфотографировать чек/],['balance',/Мои долги/]]) {
+    const b=await open({initial:json({...a.state,entry,notice:'Проверьте ввод'})});
+    assert.deepEqual(b.calls[0].data,{action:'state',open:true});
+    assert.match(b.stage.innerHTML,screen);
+    assert.equal(b.status.textContent,'Проверьте ввод');
+    if(entry==='expense') await b.click('back');
+    else await b.click('tab:home');
+    b.reply=()=>json({...a.state,entry});
+    await b.sync();
+    assert.deepEqual(b.calls.at(-1).data,{action:'state'});
+    assert.match(b.stage.innerHTML,/Мой баланс/);
+    assert.doesNotMatch(b.stage.innerHTML,screen);
+  }
+});
+
+test('a command with data focuses the private draft after explicit group choice',async()=>{
+  const a=await open({initial:json({me:2,groups:choices})});
+  const second=secondGroup(a);
+  a.reply=()=>json({...second,focus:8,entry:'expense'});
+  await a.click('switch:1');
+  assert.deepEqual(a.calls.at(-1).data,{action:'state',open:true});
+  assert.equal(a.calls.at(-1).headers['X-Group'],otherKey);
+  assert.match(a.stage.innerHTML,/Ужин в горах/);
+  assert.match(a.stage.innerHTML,/data-act="claim:0"/);
+  assert.doesNotMatch(a.stage.innerHTML,/Новый расход|friends/);
+});
+
 test('general launch with multiple groups shows only titles until a choice is made',async()=>{
   const a=await open({initial:json({me:2,groups:choices})});
-  assert.deepEqual(a.calls[0].data,{action:'state'});
+  assert.deepEqual(a.calls[0].data,{action:'state',open:true});
   assert.ok(!('X-Group' in a.calls[0].headers));
   assert.match(a.stage.innerHTML,/Выберите группу/);
   assert.match(a.stage.innerHTML,/&amp; &lt;friends&gt;/);
@@ -466,7 +669,7 @@ test('general launch with multiple groups shows only titles until a choice is ma
   assert.equal(a.calls.length,1);
   a.reply=()=>json(secondGroup(a));
   await a.click('switch:1');
-  assert.deepEqual(a.calls[1].data,{action:'state'});
+  assert.deepEqual(a.calls[1].data,{action:'state',open:true});
   assert.equal(a.calls[1].headers['X-Group'],otherKey);
   assert.match(a.stage.innerHTML,/Ужин в горах/);
   assert.doesNotMatch(a.stage.innerHTML,/opaque-|friends|Паша/);
@@ -721,7 +924,7 @@ test('a pending receipt link opens the original draft with seconds preserved, no
   assert.match(b.stage.innerHTML,/data-act="participant:2"/);
   assert.ok(!b.calls.some(c=>c.data.action==='expense'));
   const other=await open({initial:json({...initial,me:2})});
-  assert.match(other.stage.innerHTML,/Плательщик выбирает валюту/);
+  assert.doesNotMatch(other.stage.innerHTML,/Ужин|Плательщик выбирает валюту|data-act="bill:8"/);
   assert.doesNotMatch(other.stage.innerHTML,/data-act="(exchange|choose|review|claim|participant)/);
 });
 
@@ -744,7 +947,7 @@ test('photo sign-off uses a rescaled preview for JPY and does not invent a fract
   assert.doesNotMatch(a.stage.innerHTML,/data-act="claim/);
 });
 
-test('review, balances and item preview use the right distinct units, including a foreign editor',async()=>{
+test('confirmation, balances and item preview use the right distinct units, including a foreign editor',async()=>{
   const a=await open({me:1});
   Object.assign(a.draft,eur,{total:6000,qr:6000,shares:{1:3000,2:3000},convertedShares:{1:267075,2:267075},
     items:[{title:'Паста',amount:6000,people:[1,2]}]});
@@ -754,12 +957,12 @@ test('review, balances and item preview use the right distinct units, including 
   await a.click('edit');
   assert.match(a.stage.innerHTML,/Итог из QR, EUR/);
   await a.click('back');
-  a.reply=body=>{if(body.action==='review') a.draft.reviewing=true};
-  await a.click('review');
   assert.match(a.stage.innerHTML,/2\s?675,75\s₽/); // Previous balance was 5 RUB.
   assert.match(a.stage.innerHTML,/5\s?341,50\s₽/);
   assert.match(a.stage.innerHTML,/60\sEUR/);
-  assert.doesNotMatch(a.stage.innerHTML,/data-act="exchange"/);
+  assert.doesNotMatch(a.stage.innerHTML,/data-act="review"/);
+  await a.click('save');
+  assert.deepEqual(a.calls.at(-1).data,{action:'save',id:8,revision:7});
 });
 
 test('group setting requires admin, zero debt and no drafts, confirmation keeps the historical currency',async()=>{
@@ -777,6 +980,10 @@ test('group setting requires admin, zero debt and no drafts, confirmation keeps 
     {...eur,id:10,amount:534150,originalTotal:6000,payer:1,payment:false,title:'Ужин',date:when,shares:{1:267075,2:267075}},
     {id:11,amount:267075,currency:'RUB',groupCurrency:'RUB',payer:2,payment:true,date:when,shares:{1:267075}},
   ];
+  a.state.currencyLocked=true;
+  await a.sync();
+  assert.doesNotMatch(a.stage.innerHTML,/data-act="groupCurrency"/);
+  a.state.currencyLocked=false;
   await a.sync();
   await a.click('groupCurrency');
   await a.click('chooseCurrency:JPY');

@@ -117,6 +117,7 @@ const goButton = (...args) => `<div class="actions">${action(...args)}</div>`;
 const segments = (key,choices,selected) => `<div class="segments">${choices.map((v,i)=>button(key+':'+i,esc(v),'',pressed(selected===i))).join('')}</div>`;
 const info = str => `<div class="notice section">${esc(str)}</div>`;
 const note = str => `<p class="sm safe-note">${esc(str)}</p>`;
+const privateDraft = () => note('Черновик видите только вы. Итог появится в группе «'+state.groupLabel+'» после подтверждения.');
 const empty = str => `<div class="empty">${esc(str)}</div>`;
 const errorBox = '<div class="err" role="alert"></div>';
 const missingFriends = () => ids.length > 1 ? '' : info('Попросите друзей отправить /join в группе, затем заново откройте форму.');
@@ -165,14 +166,14 @@ function hero(clickable=true) {
 // Open and settled operations use separate identifiers.
 function receiptProgress(b) {
   if (b.pendingCurrency) {
-    return {bar:'',text:owner(b)?'Выберите валюту':'Плательщик выбирает валюту'};
+    return {bar:'',text:'Выберите валюту'};
   }
   const paid=b.items.filter(i=>i.amount>0);
   const missing=paid.filter(i=>!i.people.length);
   const filled=paid.length-missing.length;
   const percent=paid.length ? 100*filled/paid.length : 0;
   const bar=b.byItem?`<div class="track"><svg viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect width="${percent}" height="6"/></svg></div>`:'';
-  const text=b.reviewing?'На подтверждении':b.byItem?'Распределено '+filled+' из '+paid.length:
+  const text=b.byItem?'Распределено '+filled+' из '+paid.length:
     !b.expense&&!b.canAssign?'Сверьте итог и позиции':'Поровну · '+b.people.length+' чел.';
   return {bar,text,missing};
 }
@@ -207,8 +208,9 @@ function bills() {
     ${root.querySelector('#scan-art').innerHTML}`,'hero scan-hero')+
     `<div class="actions source-actions">${action('gallery','Из галереи','Images','')+action('manual','Вручную','PencilLine','')}</div>`+
     errorBox+heading('В работе')+
-    (state.drafts.length?state.drafts.map(ticket).join(''):section(empty('Пока нет открытых чеков и расходов.')))+
-    note('Здесь также появляются чеки из группы. Отправьте фото с подписью /check.')+
+    (state.scanning?info('Распознаю чек из чата. Он появится здесь автоматически.'):state.scanNotice?info(state.scanNotice):'')+
+    (state.drafts.length?state.drafts.map(ticket).join(''):state.scanning?'':section(empty('Пока нет открытых чеков и расходов.')))+
+    note('Фото с подписью /check и расходы из команды /expense тоже появятся здесь. Черновики видите только вы.')+
     goButton('expense','Расход без чека','Plus','');
 }
 function members() {
@@ -240,6 +242,8 @@ function sharesRows(ownerId,shares,code) {
   return section([ownerId,...Object.keys(shares).map(Number).filter(x=>x!==ownerId)].map(id=>
     row(avatar(id),label(id),id===ownerId?'Доля плательщика':me(id)+' → '+me(ownerId),amount(shares[id]||0,code))).join(''),'compact');
 }
+const ownExpense = e => e && !e.payment && e.payer===state.me;
+const canDelete = e => ownExpense(e) && e.canDelete===true && (!e.groupCurrency||e.groupCurrency===groupCurrency());
 function detail(p) {
   const event=state.history.find(e=>e.id===p.id);
   if (!event) return info('Запись недоступна.');
@@ -248,7 +252,10 @@ function detail(p) {
   return section(`${disc('Wallet','lilac')}<h2 class="wrap">${esc(event.title)}</h2>
     <strong class="big money">${money(event.amount,event.groupCurrency)}</strong><small>${esc(paidBy(event.payer))} · ${stamp(event.occurredAt||event.date)}</small>`+
     rateInfo(event,event.originalTotal),'minihero')+
-    heading('По участникам')+sharesRows(event.payer,event.shares,event.groupCurrency);
+    heading('По участникам')+sharesRows(event.payer,event.shares,event.groupCurrency)+
+    (canDelete(event)?goButton('deleteExpense','Удалить расход','Trash2','danger'):
+      ownExpense(event)&&event.groupCurrency&&event.groupCurrency!==groupCurrency()?
+        note('Для удаления этого расхода сначала верните валюту расчётов группы на '+event.groupCurrency+'.'):'');
 }
 function balances(p) {
   const mine=(incoming,title)=>{
@@ -303,8 +310,9 @@ function rateInfo(q,original) {
     <small>${esc(q.source)} · ${stamp(q.rateAt)}</small>
   </div>`;
 }
+const canChangeGroupCurrency = () => state.canSetCurrency&&!state.currencyLocked&&!state.debts.length&&!state.drafts.length;
 function groupSetting() {
-  const editable=state.canSetCurrency&&!state.debts.length&&!state.drafts.length;
+  const editable=canChangeGroupCurrency();
   const sub=!state.canSetCurrency?'Меняет администратор группы':
     !editable?'Сначала закройте долги и черновики':'Для новых расходов и возвратов';
   return section(row(disc('ArrowRightLeft'),'Валюта расчётов',sub,
@@ -435,8 +443,8 @@ function expense(p) {
     <label>Назначение<input name="title" value="${esc(p.title)}" maxlength="80" placeholder="Например, такси до дома" required></label>
     <div class="sep"></div>${row(avatar(state.me),'Плательщик',label(state.me),'')}`,'inset')}
     ${participantList(p)}<div class="sm section" aria-live="polite" id="split"></div>${errorBox}
-    ${info('Голосование появится в группе «'+state.groupLabel+'». Долги изменятся после вашего подтверждения.')}
-    <div class="actions"><button type="submit" class="action primary">Создать голосование ${icon('ArrowRight',18)}</button></div>
+    ${privateDraft()}
+    <div class="actions"><button type="submit" class="action primary">Создать расчёт ${icon('ArrowRight',18)}</button></div>
   </form>`;
 }
 function previewShares(p) {
@@ -464,19 +472,22 @@ function discountNote(b) {
   return note('До скидки '+money(gross,b.currency,pending)+' · Скидка или бонусы −'+
     money(b.discount,b.currency,pending)+'. Скидка распределена пропорционально стоимости позиций.');
 }
-function review(b) {
+function confirmation(b,missing) {
+  if (b.byItem&&missing.length) {
+    const labels=missing.slice(0,2).map(i=>'«'+i.title+'»').join(', ');
+    return info('Выберите участников для '+labels+(missing.length>2?' и ещё '+(missing.length-2)+' поз.':'.'));
+  }
+  if (!b.byItem&&!b.people.length) return info('Выберите участников расчёта.');
+  if (b.expense&&!hasDebt(b)) return info('Выберите хотя бы одного друга с ненулевой долей.');
   const shares=convertedShares(b),after=balance(shares),changes=hasDebt(b);
   const preview=changes?heading('Баланс после расчёта')+section(
     `<div class="between"><span>Мне должны</span><b class="money pos">${money(after.incoming)}</b></div>
      <div class="between"><span>Я должен</span><b class="money">${money(after.outgoing)}</b></div>
      <small>С учётом прошлых расходов и возвратов</small>`,'summary')
     :info('Вся сумма у плательщика. Чек закроется без записи в историю, баланс останется прежним.');
-  return section(`${receiptDisc(b)}<h2 class="wrap">${esc(b.title)}</h2>
-    <strong class="big money">${money(b.convertedTotal??b.total)}</strong><small>${esc(paidBy(b.owner))}</small>`+
-    rateInfo(b,b.total),'minihero')+discountNote(b)+
-    heading('По участникам')+sharesRows(b.owner,shares)+(owner(b)?preview+
-    goButton('save',changes?'Подтвердить расчёт':'Закрыть без долгов','Check')+
-    goButton('reopen','Вернуться к выбору','ArrowLeft',''):info('Плательщик проверяет суммы. Голосование приостановлено.'));
+  return (b.byItem?heading('По участникам')+sharesRows(b.owner,shares):'')+
+    preview+(changes?privateDraft():'')+
+    goButton('save',changes?'Подтвердить расчёт':'Закрыть без долгов','Check');
 }
 
 
@@ -495,33 +506,27 @@ function portionRows(b,person,byDish=false) {
   }).join(''),'compact');
 }
 function byItem(b,p) {
-  const payer=owner(b), byDish=payer&&p.mode===1;
-  const person=payer&&names.has(p.person)?p.person:state.me;
-  let controls=payer?`<div class="section">${segments('modeView',['По людям','По блюдам'],p.mode||0)}</div>`:
-    info('Отметьте свои блюда. Расчёт подтвердит плательщик — '+name(b.owner)+'.');
-  let select='';
-  if (payer&&!byDish) {
-    select=`<div class="pick" aria-label="Чьи блюда отмечаете">${ownFirst().map(id=>button('selectPerson:'+id,
-      avatar(id)+`<span class="cut">${esc(me(id))}</span>`,'',pressed(person===id)+` aria-label="${esc(label(id))}"`)).join('')}</div>`;
-  }
+  const byDish=p.mode===1;
+  const person=names.has(p.person)?p.person:state.me;
+  let controls=`<div class="section">${segments('modeView',['По людям','По блюдам'],p.mode||0)}</div>`;
   if (!byDish) {
+    const select=`<div class="pick" aria-label="Чьи блюда отмечаете">${ownFirst().map(id=>button('selectPerson:'+id,
+      avatar(id)+`<span class="cut">${esc(me(id))}</span>`,'',pressed(person===id)+` aria-label="${esc(label(id))}"`)).join('')}</div>`;
     controls+=`<div class="floating">${select}<div class="between share-title">
       <h3 class="wrap">${person===state.me?'Мои позиции':esc(name(person))}</h3>
       <b class="blue money">${money(convertedShares(b)[person]||0)}</b></div></div>`;
   }
-  return controls+portionRows(b,person,byDish)+note('Общее блюдо делится поровну между всеми, кто его выбрал.');
+  return controls+portionRows(b,person,byDish)+note('Общее блюдо делится поровну между отмеченными участниками.');
 }
 function byParticipant(b) {
-  const choose=owner(b),shares=convertedShares(b);
-  let rows=ownFirst().map(id=>{
-    const checked=b.people.includes(id), allowed=choose||id===state.me;
-    return row(avatar(id),label(id),'', (id in shares?amount(shares[id]):'')+
-      (allowed?check(checked):checked?icon('Check',18):''),
-      allowed?'participant:'+id:'',pressed(checked));
+  const shares=convertedShares(b);
+  const rows=ownFirst().map(id=>{
+    const checked=b.people.includes(id);
+    return row(avatar(id),label(id),'',(id in shares?amount(shares[id]):'')+check(checked),
+      'participant:'+id,pressed(checked));
   }).join('');
-  return heading('Делим поровну',choose?(ids.every(id=>b.people.includes(id))?'Снять все':'Выбрать всех'):'','setAll')+
-    section(rows,'compact')+(!choose?note('Вы можете изменить только своё участие.'+
-      (!b.expense&&b.canAssign?' Перейти к разделению по позициям может плательщик.':'')):'');
+  return heading('Делим поровну',ids.every(id=>b.people.includes(id))?'Снять все':'Выбрать всех','setAll')+
+    section(rows,'compact');
 }
 // Every priced row remains a way into assignment, even if the group is
 // currently splitting equally. A tap never changes the shared bill by itself.
@@ -543,13 +548,13 @@ function mismatchText(b) {
     (gap>0?'До итога не хватает ':'Сверх итога ')+money(Math.abs(gap),b.currency)+'.';
 }
 function startAssignment(b,pick) {
-  if (!b||b.expense||!owner(b)||b.reviewing) return;
+  if (!b||b.expense||!owner(b)) return;
   if (pick!=null&&!(b.items[pick]?.amount>0)) return;
   if (b.pendingCurrency) return go('exchange',{...exchangeData(b),pick});
   if (!b.canAssign) return go('edit',{...editData(b),pick});
   if (!b.byItem) return go('confirm',{id:b.id,revision:b.revision,action:'mode',pick,
     title:'Разделить чек по позициям?',
-    message:'Каждый участник оплатит свои позиции. Общее блюдо делится поровну между теми, кто его выбрал.',
+    message:'Выберите участников для каждого блюда. Общие позиции разделятся между ними поровну.',
     cta:'К позициям'});
   if (pick!=null) {
     const item=b.items[pick];
@@ -558,9 +563,7 @@ function startAssignment(b,pick) {
 }
 function receipt(p) {
   const b=bill(p.id);
-  if (!b) return info('Чек закрыт или истёк срок голосования.')+goButton('tab:bills','К чекам');
-  if (b.reviewing) return review(b);
-  const payer=owner(b);
+  if (!b||!owner(b)) return info('Черновик закрыт или недоступен.')+goButton('tab:bills','К чекам');
   const {bar,text,missing}=receiptProgress(b);
   const mismatch=!b.expense&&!b.canAssign;
   const pending=b.pendingCurrency&&!b.requestedCurrency;
@@ -571,30 +574,27 @@ function receipt(p) {
     ${discountNote(b)}
     ${bar}<div class="between sm light"><span>${text}</span>${b.byItem&&!b.pendingCurrency?
       `<b class="${missing.length?'blue':'pos'}">${missing.length?'Осталось '+money(sum(missing),b.currency):'Всё готово'}</b>`:''}</div>
-    ${b.photo||payer?`<div class="between">
+    <div class="between">
       ${b.photo?button('photo',icon('Image',16)+'Оригинал','link'):''}
-      ${payer?button('edit',icon('PencilLine',16)+(b.expense?'Изменить сумму':'Изменить чек'),'link'):''}
-    </div>`:''}
-    ${payer&&!b.pendingCurrency?button('exchange',icon('ArrowRightLeft',16)+'Валюта и время оплаты','link'):''}`,'inset');
+      ${button('edit',icon('PencilLine',16)+(b.expense?'Изменить сумму':'Изменить чек'),'link')}
+    </div>
+    ${!b.pendingCurrency?button('exchange',icon('ArrowRightLeft',16)+'Валюта и время оплаты','link'):''}`,'inset');
+  const cancel=goButton('cancel',b.expense?'Отменить расход':'Отменить чек','','danger');
   if (b.pendingCurrency) {
-    return summary+(payer?goButton('exchange','Выбрать валюту','ArrowRightLeft'):'')+
-      (b.items.length?heading('Позиции')+receiptLines(b):'')+errorBox+
-      (payer?goButton('cancel',b.expense?'Отменить расход':'Отменить чек','','danger'):goButton('back','Готово','Check'));
+    return summary+goButton('exchange','Выбрать валюту','ArrowRightLeft')+
+      (b.items.length?heading('Позиции')+receiptLines(b):'')+errorBox+cancel;
   }
-  const discrepancy=mismatch?info(mismatchText(b)+(payer?
-    ' Сверьте чек, чтобы назначить блюда участникам.':' Сверить чек может плательщик.')):'';
-  const assign=payer&&!b.expense&&!b.byItem?
+  const discrepancy=mismatch?info(mismatchText(b)+' Сверьте чек, чтобы назначить блюда участникам.'):'';
+  const assign=!b.expense&&!b.byItem?
     goButton(mismatch?'assign':'mode',mismatch?'Сверить и распределить позиции':'Разделить по позициям','Utensils'):'';
   const items=!b.byItem&&b.items.length?`<details><summary>Позиции чека · ${b.items.length}</summary>${
     receiptLines(b)
   }</details>`:'';
   const unavailable=!b.total&&!b.canAssign;
   const choices=unavailable?'':(b.byItem?byItem(b,p):byParticipant(b));
-  const controls=payer?(
-    (!unavailable?goButton('review','Проверить расчёт','ArrowRight'):'')+
-    (b.byItem?goButton('mode','Разделить весь чек поровну','',''):'')+
-    goButton('cancel',b.expense?'Отменить расход':'Отменить чек','','danger')):goButton('back','Готово','Check');
-  return summary+discrepancy+assign+items+choices+missingFriends()+errorBox+controls;
+  return summary+discrepancy+assign+items+choices+missingFriends()+errorBox+
+    (unavailable?'':confirmation(b,missing))+
+    (b.byItem?goButton('mode','Разделить весь чек поровну','',''):'')+cancel;
 }
 function editData(b) {
   return {
@@ -626,17 +626,16 @@ function edit(p) {
       <input name="checkTotal" inputmode="decimal" maxlength="16" placeholder="0" value="${esc(p.target)}" ${p.qr?'readonly':''}></label>
     ${!p.expense?'<div class="compare"><b id="match" aria-live="polite"></b></div>':''}`;
   const fresh=p.conflict&&bill(p.id);
-  const conflict=fresh?info('В группе изменили расчёт. Сравните текущую версию с вашим вводом и выберите, какую оставить.')+
+  const conflict=fresh?info('Черновик изменился. Сравните сохранённую версию с вашими правками и выберите, какую оставить.')+
     section(fresh.items.map(i=>row('',i.title,i.people.map(me).join(', '),amount(i.amount,fresh.currency))).join('')+
-      row('','Итог в группе',fresh.byItem?'':fresh.people.map(me).join(', '),amount(fresh.total,fresh.currency)),'compact')+
-    goButton('reloadEdit','Загрузить из группы вместо моих правок','RotateCcw',''):'';
+      row('','Сохранённый итог',fresh.byItem?'':fresh.people.map(me).join(', '),amount(fresh.total,fresh.currency)),'compact')+
+    goButton('reloadEdit','Загрузить сохранённую версию','RotateCcw',''):'';
   const reconcile=p.assign?info('Сверьте позиции с оригиналом. Проверьте, нет ли лишних строк, и укажите общую скидку, если она есть.'):'';
   return (p.photo?button('photo',icon('Image',18)+'Посмотреть оригинал','link invoice'):'')+reconcile+
     section((manual?currencyFields(p)+'<div class="sep"></div>':'')+rows+target,'inset')+conflict+
-    info(manual?'Голосование появится в группе «'+state.groupLabel+'». Долги изменятся после вашего подтверждения.':
-      'После сохранения все отметки участников будут сброшены.')+
-    errorBox+goButton('saveLines',manual?'Создать голосование':p.conflict?'Заменить моими данными и сбросить отметки':
-      p.assign?'Сохранить и перейти к позициям':'Сохранить и сбросить отметки','Check');
+    (manual?privateDraft():p.expense?'':info('После сохранения позиции нужно будет распределить заново.'))+
+    errorBox+goButton('saveLines',manual?'Создать расчёт':p.conflict?'Заменить моими данными':
+      p.expense?'Сохранить сумму':p.assign?'Сохранить и перейти к позициям':'Сохранить и сбросить отметки','Check');
 }
 const filledLines = p => p.lines.filter(l=>l[0].trim()||l[1].trim());
 const discountValue = p => p.discount.trim()?parse(p.discount,p.currency):0;
@@ -695,7 +694,7 @@ function upload(p) {
   if (p.pending) return section(`<div class="scanning"><img alt="Чек" src="${esc(p.url)}"></div>
     <h2 role="status">Распознаю позиции…</h2><small>Не закрывайте приложение до завершения.</small>`,'minihero');
   return section(`<img class="preview" alt="Фото для распознавания" src="${esc(p.url)}">`,'inset')+
-    info('Бот распознает фото и отправит черновик в группу «'+state.groupLabel+'». Участники смогут открыть оригинал. После выбора валюты начнётся голосование.')+
+    info('Фото и черновик видите только вы. В группу «'+state.groupLabel+'» бот отправит только итог после подтверждения.')+
     errorBox+goButton('scan','Распознать и выбрать валюту','ScanLine')+goButton('back','Отмена','','');
 }
 async function pickFile(file,input) {
@@ -721,8 +720,10 @@ async function pickFile(file,input) {
   }
 }
 function confirmPage(p) {
+  const deleting=p.action==='deleteExpense';
   return section(`<h2 class="wrap">${esc(p.title)}</h2><p class="sm">${esc(p.message)}</p>`,'minihero')+
-    goButton('confirm',p.cta,'',p.action==='cancel'?'danger':'primary')+goButton('back',p.action==='setCurrency'?'Назад':'Назад к расчёту','','');
+    goButton('confirm',p.cta,'',deleting||p.action==='cancel'?'danger':'primary')+
+    goButton('back',deleting?'Отмена':p.action==='setCurrency'?'Назад':'Назад к расчёту','','');
 }
 
 
@@ -740,8 +741,7 @@ function titleFor(p) {
   if (p.view==='currencies'&&p.group) return 'Валюта расчётов';
   if (p.view==='bill'){
     const b=bill(p.id);
-    if (b?.reviewing) return 'Проверка расчёта';
-    if (b?.expense) return 'Разделить расход';
+    if (b?.expense) return 'Подтверждение расхода';
   }
   if (p.view==='edit') {
     if (p.expense) return 'Изменить сумму';
@@ -857,6 +857,8 @@ function applyTheme() {
   document.documentElement.dataset.theme=appearance;
 }
 function install(data,choice) {
+  // Only the payer can access an unconfirmed draft, including through a deep link.
+  data.drafts=data.drafts.filter(b=>b.owner===data.me);
   data.groupLabel = choice?.title === data.group ? choice.label :
     state?.groupKey === data.groupKey && state.group === data.group ? state.groupLabel : data.group;
   state=data;
@@ -974,13 +976,16 @@ async function start(key,me,choice) {
   setBusy(true);
   launchScreen(key?'Открываю группу…':'Открываю расходы группы…');
   try {
-    const data=await request('/api',{action:'state'},undefined,key,me);
+    const data=await request('/api',{action:'state',open:true},undefined,key,me);
     if (data.groups) return showGroups(data);
     install(data,choice);
-    if (!key&&state.focus!=null) openBill(state.focus,true);
+    if (state.focus!=null) openBill(state.focus,true);
+    else if (state.entry==='expense') { tab('home');handle('expense'); }
+    else if (state.entry==='check') tab('bills');
+    else if (state.entry==='balance') tab('balance');
     else if (!key&&launch.startsWith('receipt_')) {
       tab('bills');
-      notify('Чек из ссылки уже закрыт или истёк срок голосования. Проверьте историю.');
+      notify('Чек из ссылки уже закрыт или недоступен. Проверьте историю.');
     } else tab('home');
     if (state.notice) notify(state.notice);
   } catch(err) {
@@ -993,6 +998,7 @@ async function refreshAfterConflict(error) {
     install(await loadState());
   } catch(err) {
     if (unauth(err)) launchScreen(problemText(err),'groups');
+    else if (old.action==='deleteExpense') launchScreen('История изменилась. Загрузите её заново.','retry');
     else notify(problemText(error)+' Обновите данные.');
     return;
   }
@@ -1000,10 +1006,11 @@ async function refreshAfterConflict(error) {
     render();
     return notify('Валюта расчётов теперь '+groupCurrency()+'. Проверьте сумму перед отправкой.');
   }
-  if (old.view==='pay'||old.action==='setCurrency') tab('balance');
+  if (old.action==='deleteExpense') tab('history');
+  else if (old.view==='pay'||old.action==='setCurrency') tab('balance');
   else if (['upload','expense'].includes(old.view)||(old.view==='edit'&&old.id==null)) tab('history');
   else if (old.id!=null&&!bill(old.id)) tab('bills');
-  else if (old.view==='edit'&&old.id!=null&&!bill(old.id).reviewing&&
+  else if (old.view==='edit'&&old.id!=null&&
            (bill(old.id).currency||groupCurrency())===old.currency) {
     old.conflict=true;
     delete old.pick;
@@ -1032,8 +1039,10 @@ async function send(payload,endpoint='/api') {
     if (scan||action==='expense'||action==='manual') {
       if (state.focus!=null) openBill(state.focus,true);
       else tab('bills');
-      feedback=state.focus==null?'Список чеков обновлён':bill(state.focus)?.pendingCurrency?
-        'В группе создан черновик':'Голосование открыто в группе';
+      feedback=state.focus==null?'Список чеков обновлён':'Черновик создан';
+    } else if (action==='deleteExpense') {
+      tab('history');
+      feedback='Расход удалён. Баланс пересчитан.';
     } else if (action==='setCurrency') {
       tab('balance');
       feedback='Валюта расчётов · '+groupCurrency();
@@ -1052,7 +1061,7 @@ async function send(payload,endpoint='/api') {
         startAssignment(current,index);
       } else if ((old.assign||action==='mode')&&current?.byItem) window.scrollTo(0,0);
     } else {
-      render(['review','reopen'].includes(action)?0:null);
+      render();
       if (action==='state') feedback='Данные обновлены';
     }
     if (state.notice||feedback) notify(state.notice||feedback);
@@ -1070,25 +1079,25 @@ function mutate(action,extra={},source=bill(route().id)) {
   if (!source) return notify('Расчёт уже закрыт.');
   return send({action,id:source.id,revision:source.revision,...extra});
 }
-// A background read never overwrites a form, a newer vote or an acknowledgement.
+// A background read never overwrites a form, a newer selection or an acknowledgement.
 async function sync(force=false) {
   if (!state||busy||polling||document.hidden) return;
   const p=route();
   if (p.view!=='bill'&&stack.length>1) return;
-  if (!force&&Date.now()-lastRefresh<(p.view==='bill'?7000:22000)) return;
+  if (!force&&Date.now()-lastRefresh<(state.scanning?3500:p.view==='bill'?7000:22000)) return;
   const active=new AbortController();
   polling=active;lastRefresh=Date.now();
   try {
     const updated=await loadState(active);
     if (active!==polling||p!==route()||busy) return;
-    const different=['group','people','drafts','version','groupCurrency','canSetCurrency'].some(key=>JSON.stringify(state[key])!==JSON.stringify(updated[key]));
+    const different=['group','people','drafts','version','groupCurrency','canSetCurrency','currencyLocked','scanning','scanNotice'].some(key=>JSON.stringify(state[key])!==JSON.stringify(updated[key]));
     if (!different) return;
     const before=p.view==='bill'&&bill(p.id);
     install(updated);
     const current=p.view==='bill'&&bill(p.id);
     if (before&&!current) {tab('bills');notify('Расчёт закрыт или истёк.');return}
     if (current&&!names.has(p.person)) p.person=state.me;
-    render(current&&before&&current.reviewing!==before.reviewing?0:null);
+    render();
   } catch(err) {
     if (active!==polling) return;
     if (unauth(err)) launchScreen(problemText(err),'groups');
@@ -1112,13 +1121,13 @@ function handle(cmd,a,z) {
     case 'filter':p.filter=k;return render();
     case 'expense':return go('expense',{value:'',title:'',people:[state.me],currency:groupCurrency(),nonce:nonce()});
     case 'exchange':
-      if (b&&owner(b)&&!b.reviewing) go('exchange',exchangeData(b));
+      if (b&&owner(b)) go('exchange',exchangeData(b));
       return;
     case 'applyCurrency':
       if (fxError(p)) return warn(fxError(p));
       return mutate('currency',fxData(p),p);
     case 'groupCurrency':
-      if (state.canSetCurrency&&!state.debts.length&&!state.drafts.length) {
+      if (canChangeGroupCurrency()) {
         go('currencies',{currency:groupCurrency(),group:true});
       }
       return;
@@ -1147,6 +1156,14 @@ function handle(cmd,a,z) {
     case 'person':p.people=toggle(p.people,k);return render();
     case 'allPeople':p.people=p.people.length===ids.length?[]:[...ids];return render();
     case 'detail':return go('detail',{id:k});
+    case 'deleteExpense':{
+      const event=state.history.find(e=>e.id===p.id);
+      if (p.view!=='detail'||!canDelete(event)) return;
+      return go('confirm',{action:'deleteExpense',id:event.id,version:state.version,
+        title:'Удалить расход «'+event.title+'» на '+money(event.amount,event.groupCurrency)+'?',
+        message:'Операция от '+stamp(event.occurredAt||event.date)+' исчезнет из истории группы «'+state.groupLabel+'». Долги пересчитаются. Подтверждённые возвраты сохранятся. Если вам уже вернули деньги, может появиться обратный долг.',
+        cta:'Да, удалить расход'});
+    }
     case 'pair':{
       const d=state.debts.find(d=>d.from===k&&d.to===Number(z));
       if (d) go('pair',{d,version:state.version});
@@ -1185,33 +1202,23 @@ function handle(cmd,a,z) {
     case 'edit':if (b&&owner(b)) go('edit',editData(b));return;
     case 'modeView':p.mode=k;return render();
     case 'selectPerson':p.person=k;return render();
-    case 'claim':{
-      const id=owner(b)?p.person:state.me;
-      return mutate('claim',{index:k,people:toggle(b.items[k].people,id)});
-    }
+    case 'claim':return mutate('claim',{index:k,people:toggle(b.items[k].people,p.person)});
     case 'participant':return mutate('participants',{people:toggle(b.people,k)});
     case 'setAll':return mutate('participants',{people:ids.every(id=>b.people.includes(id))?[]:ids});
     case 'assign':return startAssignment(b,a==null?undefined:k);
     case 'dish':return startAssignment(b,k);
     case 'saveDish':return mutate('claim',{index:p.index,people:p.people},p);
     case 'cancel':return go('confirm',{id:b.id,revision:b.revision,action:'cancel',
-      title:b.expense?'Отменить расход?':'Отменить чек?',message:b.title+' · Отметки всех участников исчезнут. Баланс останется прежним.',
+      title:b.expense?'Отменить расход?':'Отменить чек?',message:'Черновик «'+b.title+'» исчезнет. Баланс останется прежним.',
       cta:'Да, отменить'});
     case 'mode':return !b.byItem?startAssignment(b):go('confirm',{id:b.id,revision:b.revision,action:'mode',
       title:'Разделить поровну?',message:'Проверьте состав участников после переключения. Вы сможете добавить или убрать людей.',
       cta:'Разделить поровну'});
-    case 'confirm':return p.action==='setCurrency'?send({action:p.action,currency:p.currency}):mutate(p.action,{},p);
-    case 'review':{
-      if (!b.byItem&&!b.people.length) return warn('Выберите участников расчёта.');
-      if (b.expense&&!hasDebt(b)) return warn('Выберите хотя бы одного друга с ненулевой долей.');
-      const missing=receiptProgress(b).missing;
-      if (b.byItem&&missing.length) {
-        const labels=missing.slice(0,2).map(i=>'«'+i.title+'»').join(', ');
-        return warn('Выберите участников для '+labels+(missing.length>2?' и ещё '+(missing.length-2)+' поз.':'.'));
-      }
-      return mutate('review');
-    }
-    case 'reopen':return mutate('reopen');
+    case 'confirm':
+      if (p.view!=='confirm') return;
+      if (p.action==='setCurrency') return send({action:p.action,currency:p.currency});
+      if (p.action==='deleteExpense') return send({action:p.action,id:p.id,version:p.version});
+      return mutate(p.action,{},p);
     case 'save':return mutate('save');
   }
 }

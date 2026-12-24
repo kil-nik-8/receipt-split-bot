@@ -21,7 +21,7 @@ from .connect import DATA, claim, owner, write_file
 from .secret import read_token
 
 
-GROUP_MENU = (
+PREVIOUS_GROUP_MENU = (
     BotCommand("app", "Открыть Collector · чеки, расходы и баланс"),
     BotCommand("expense", "Добавить расход без чека"),
     BotCommand("check", "Разделить чек по фотографии"),
@@ -33,11 +33,24 @@ GROUP_MENU = (
 )
 
 
+GROUP_MENU = (
+    BotCommand("app", "Открыть Collector · чеки, расходы и баланс"),
+    BotCommand("balance", "Посмотреть долги"),
+    BotCommand("expense", "Черновик расхода · продолжить в /app"),
+    BotCommand("check", "Фото чека · продолжить в /app"),
+    BotCommand("paid", "Открыть возвраты при следующем входе в /app"),
+    BotCommand("join", "Добавиться в список участников"),
+    BotCommand("start", "Начать работу"),
+    BotCommand("help", "Как пользоваться ботом"),
+)
+
+
 async def ensure_group_menu(bot, chat_id):
     """Keep custom menus and other chats intact. Menu failures must not break pairing."""
     scope = BotCommandScopeChat(chat_id)
     with suppress(TelegramError):
-        if not await bot.get_my_commands(scope=scope):
+        commands = await bot.get_my_commands(scope=scope)
+        if not commands or tuple(commands) == PREVIOUS_GROUP_MENU:
             await bot.set_my_commands(GROUP_MENU, scope=scope)
 
 
@@ -142,6 +155,9 @@ def add_pairing(app, allowed, expected, *, expected_id=None):
             from receiptbot.mini import start_mini
             legacy = os.getenv("COLLECTOR_CHAT")
             await start_mini(application, os.environ["COLLECTOR_URL"], int(legacy) if legacy else None)
+            for chat in sorted(allowed):
+                if chat < 0:
+                    await ensure_group_menu(bot, chat)
         status("ready", bot)
 
     async def start(update, context):
@@ -194,7 +210,10 @@ def add_pairing(app, allowed, expected, *, expected_id=None):
                         f"{ROSTER_NOTICE}\n"
                         f"Владелец может отключить группу командой /disconnect@{bot.username}.")
                 if getattr(app.bot_data["receipt_bot"], "mini", None):
-                    text += f"\nОткрыть Collector в этой группе — /app@{bot.username}."
+                    text = (f"Группа подключена. Открыть Collector — /app@{bot.username}. "
+                            "Добавьте расход в приложении или отправьте фото с подписью /check. "
+                            "Черновик увидит только автор. Итог появится здесь после подтверждения.\n"
+                            f"{ROSTER_NOTICE}\nВладелец может отключить группу командой /disconnect@{bot.username}.")
         await reply_to_command(app.bot_data["receipt_bot"].ledger, update, context, command[1:], text)
         if was_connected or chat.id in allowed:
             await delete_user_command(update, context)

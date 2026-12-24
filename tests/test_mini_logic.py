@@ -28,37 +28,33 @@ class MiniAppDraftTest(unittest.TestCase):
             mutate(self.draft, user, NAMES, request)
         self.assertEqual(vars(self.draft), before)
 
-    def test_owner_assignments_and_friend_votes_share_telegram_ballot(self):
+    def test_only_owner_assigns_portions_without_review_or_reopen(self):
         d = self.draft
         mutate(d, 1, NAMES, dict(action="claim", index=1, people=[2, 3]))
         self.assertEqual((d.revision, d.generation), (1, 0))
-        d.click("item", 2, 2, NAMES)
-        mutate(d, 3, NAMES, dict(action="claim", index=2, people=[2, 3]))
+        self.rejected(2, action="claim", index=2, people=[2])
+        self.rejected(3, action="claim", index=1, people=[2])
+        mutate(d, 1, NAMES, dict(action="claim", index=2, people=[2, 3]))
         self.assertEqual(d.validated_shares(), {1: 0, 2: 101, 3: 101})
-        self.assertEqual((d.revision, d.generation), (3, 0))
+        self.assertEqual((d.revision, d.generation), (2, 0))
         self.rejected(3, action="claim", index=1, people=[3])
         self.rejected(2, action="claim", index=1, people=[1, 2, 3])
         self.rejected(1, action="participants", people=[2])
-        mutate(d, 3, NAMES, dict(action="claim", index=1, people=[2]))
+        mutate(d, 1, NAMES, dict(action="claim", index=1, people=[2]))
         self.assertEqual(d.claims[1], {2})
-        mutate(d, 2, NAMES, dict(action="claim", index=1, people=[]))
+        mutate(d, 1, NAMES, dict(action="claim", index=1, people=[]))
         self.assertEqual(d.unclaimed, 1)
-        self.rejected(1, action="review")
+        with self.assertRaises(ValueError):
+            d.validated_shares()
         mutate(d, 1, NAMES, dict(action="claim", index=1, people=[3]))
-        self.rejected(2, action="review")
-        mutate(d, 1, NAMES, dict(action="review"))
-        self.assertTrue(d.reviewing)
-        self.assertEqual((d.revision, d.generation), (7, 1))
-        self.rejected(1, action="claim", index=1, people=[])
-        self.rejected(1, action="edit", items=ITEMS, total=500)
-        self.rejected(3, action="reopen")
-        mutate(d, 1, NAMES, dict(action="reopen"))
-        self.assertFalse(d.reviewing)
-        self.assertEqual((d.revision, d.generation), (8, 2))
+        self.assertEqual(d.validated_shares(), {1: 0, 2: 51, 3: 151})
+        for action in ("review", "reopen"):
+            self.rejected(1, action=action)
+            self.rejected(2, action=action)
         self.rejected(3, action="mode")
         mutate(d, 1, NAMES, dict(action="mode"))
         self.assertFalse(d.by_item)
-        self.assertEqual((d.revision, d.generation), (9, 3))
+        self.assertEqual((d.revision, d.generation), (6, 1))
 
     def test_free_rows_invalid_indices_members_and_unsupported_actions(self):
         for index in (None, False, 0, 1.0, -1, 3, "1", [], {}):
@@ -74,9 +70,9 @@ class MiniAppDraftTest(unittest.TestCase):
         self.draft.private = True
         self.rejected(1, action="claim", index=1, people=[1])
 
-    def test_bulk_corrections_validate_before_clearing_votes(self):
+    def test_bulk_corrections_validate_before_clearing_assignments(self):
         d = self.draft
-        d.click("item", 1, 2, NAMES)
+        mutate(d, 1, NAMES, dict(action="claim", index=1, people=[2]))
         self.rejected(2, action="edit", items=ITEMS, total=500)
         self.rejected(1, action="edit", items=ITEMS, total=499)
         self.rejected(1, action="edit", items=ITEMS + [None], total=500)
@@ -92,21 +88,26 @@ class MiniAppDraftTest(unittest.TestCase):
         self.assertEqual(self.draft.skipped, [])
         self.assertTrue(self.draft.by_item)
 
-    def test_expense_payer_can_opt_out_and_friends_can_only_change_own_choice(self):
+    def test_expense_payer_can_opt_out_and_friends_cannot_change_even_their_own_choice(self):
         self.draft = d = create_draft(-1, 1, NAMES, EXPENSE)
         self.assertEqual(d.validated_shares(), {2: 5001, 3: 5000})
         self.rejected(2, action="participants", people=[2])
+        self.rejected(3, action="participants", people=[2])
         self.rejected(1, action="claim", index=0, people=[2])
-        mutate(d, 3, NAMES, dict(action="participants", people=[2]))
+        mutate(d, 1, NAMES, dict(action="participants", people=[2]))
         self.assertEqual(d.validated_shares(), {2: 10001})
-        mutate(d, 2, NAMES, dict(action="participants", people=[]))
-        self.rejected(1, action="review")
+        mutate(d, 1, NAMES, dict(action="participants", people=[]))
+        with self.assertRaises(ValueError):
+            d.validated_shares()
         mutate(d, 1, NAMES, dict(action="participants", people=[1, 3]))
         self.assertEqual((d.revision, d.generation), (3, 0))
         self.rejected(1, action="edit", items=ITEMS, total=500)
         mutate(d, 1, NAMES, dict(action="edit", items=[], total=500))
-        self.assertEqual((d.total, d.people, d.expense_name), (500, {1}, "Такси домой"))
-        self.rejected(1, action="review")
+        self.assertEqual((d.total, d.people, d.expense_name), (500, {1, 3}, "Такси домой"))
+        self.assertEqual(d.validated_shares(), {1: 250, 3: 250})
+        mutate(d, 1, NAMES, dict(action="participants", people=[1]))
+        with self.assertRaises(ValueError):
+            d.validated_shares()
 
     def test_manual_discount_and_gross_edits_use_net_target_and_keep_qr_fixed(self):
         data = dict(MANUAL, total=402, discount=98)
@@ -158,20 +159,22 @@ class MiniAppStateTest(unittest.TestCase):
             self.ledger.join(-1, uid, name)
         self.ledger.join(-2, 1, "Другой чат")
 
-    def test_private_expired_and_other_chat_are_hidden(self):
+    def test_other_owners_private_expired_and_other_chat_are_hidden(self):
         d = Draft(1, "private-token", Receipt([Item("Вода", 0), Item("Пирог", 202, 2, 101)],
                                              202, qr_total=202, receipt_id="private-id"))
         d.photo_file_id = "private-photo"
         d.photo_data = b"private-bytes"
-        d.click("item", 2, 2, NAMES)
+        mutate(d, 1, NAMES, dict(action="claim", index=2, people=[2]))
         self.bot.drafts = {
             (-1, 4): d, (-1, 5): Draft(1, "old", d.receipt, expires=monotonic()-1),
             (-1, 6): Draft(1, "own", d.receipt, private=True), (-2, 99): d,
             (-1, 8): Draft(1, "unread", Receipt([], None)),
         }
         self.ledger.record(-2, "expense:private", 1, {1: 10}, title="Другой чат")
-        result = state(self.bot, -1, 2, "Друзья", 4)
-        self.assertEqual((result["me"], result["focus"], result["history"]), (2, 4, []))
+        other = state(self.bot, -1, 2, "Друзья", 4)
+        self.assertEqual((other["drafts"], other["focus"], other["history"]), ([], None, []))
+        result = state(self.bot, -1, 1, "Друзья", 4)
+        self.assertEqual((result["me"], result["focus"], result["history"]), (1, 4, []))
         blank, check = result["drafts"]
         self.assertEqual(blank["shares"], {})
         self.assertEqual(check["id"], 4)
@@ -181,7 +184,7 @@ class MiniAppStateTest(unittest.TestCase):
         self.assertIs(check["photo"], True)
         self.assertNotIn("private", json.dumps(result))
         self.assertNotIn("Другой чат", json.dumps(result, ensure_ascii=False))
-        self.assertIsNone(state(self.bot, -1, 2, "Друзья", 99)["focus"])
+        self.assertIsNone(state(self.bot, -1, 1, "Друзья", 99)["focus"])
         with self.assertRaises(ValueError):
             state(self.bot, -2, 3, "Другой чат")
         self.bot.allowed.clear()
@@ -204,6 +207,9 @@ class MiniAppStateTest(unittest.TestCase):
         self.assertEqual(result["debts"], [])
         payment, taxi = result["history"]
         self.assertTrue(payment["payment"])
+        self.assertFalse(payment["canDelete"])
+        self.assertTrue(taxi["canDelete"])
+        self.assertFalse(any(row["canDelete"] for row in state(self.bot, -1, 2, "Группа")["history"]))
         self.assertEqual((payment["payer"], payment["shares"], payment["amount"]), (2, {1: 51}, 51))
         self.assertEqual((taxi["payment"], taxi["title"], taxi["amount"]), (False, "Такси", 101))
         self.assertIsInstance(taxi["date"], int)

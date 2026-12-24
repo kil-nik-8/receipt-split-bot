@@ -49,6 +49,17 @@ HELP = """Как разделить расходы в группе
 /id — номер чата
 
 """ + ROSTER_NOTICE + " В открытом расчёте нажмите «Обновить», чтобы увидеть новые имена."
+APP_HELP = """Расходы группы
+
+/app — открыть Collector для этой группы
+/balance — посмотреть текущие долги
+/join — добавиться в список участников
+
+Отправьте фото с подписью /check или напишите /expense 1200 Такси. Затем откройте /app. Черновик видит только плательщик. Он распределяет сумму и подтверждает расчёт в Collector. В чат придёт только итог.
+
+В Collector можно также добавить расход с нуля, отметить получение перевода и удалить свою трату в «Истории».
+
+""" + ROSTER_NOTICE
 EDIT = "Исправления отправляй ответом на черновик. Примеры команд\n" + EDIT_EXAMPLES
 PRIVATE_HELP = """Пришли фото одного чека или файл JPEG/PNG. Я покажу позиции, цены и расхождение с итогом.
 В личном чате можно проверить распознавание без записи долгов. Кнопками оцени исходный результат.
@@ -90,6 +101,7 @@ class Draft:
     rating: int | None = None
     expense_name: str | None = None
     expense_reply_id: int | None = None
+    thread_id: int | None = None
     app_url: str | None = None
     photo_file_id: str | None = field(default=None, repr=False)
     photo_data: bytes | None = field(default=None, repr=False)
@@ -169,6 +181,8 @@ class Draft:
         if self.reviewing:
             raise ValueError("Сначала нажми «Вернуться к выбору».")
         if self.shared_to:
+            if self.app_url:
+                raise ValueError("Исправьте черновик в Collector.")
             raise ValueError("Чек уже отправлен. Исправь его ответом в группе.")
         if self.expense_name and (command != "total" or len(args) != 1):
             raise ValueError("У расхода нет позиций. Чтобы изменить сумму, ответь /total 1200,50.")
@@ -330,13 +344,16 @@ class Draft:
             keyboard += [[button(label, f"rate:{self.revision}:{i}")] for i, label in enumerate(RATINGS)]
         else:
             lines.append(f"\nОценка · {RATINGS[self.rating]}. Посмотреть все — /stats")
-        if self.shared_to:
+        if self.shared_to and self.app_url:
+            lines.append(f"\nЧерновик для «{self.shared_to}» готов. Распределите позиции в Collector.")
+            keyboard.insert(0, [InlineKeyboardButton("Открыть черновик", url=self.app_url)])
+        elif self.shared_to:
             lines.append(f"\nЧек отправлен в «{self.shared_to}». Выбор валюты и правки доступны в группе.")
         elif self.share_enabled:
             if self.can_assign:
                 keyboard.insert(0, [button("Разделить с друзьями", f"groups:{self.revision}:0")])
             else:
-                lines.append("\nЧтобы открыть голосование, исправь расхождение в суммах.")
+                lines.append("\nЧтобы разделить чек, исправь расхождение в суммах.")
         keyboard.append([button("Закрыть", f"cancel:{self.revision}:0")])
         return money_text("\n".join(lines)), InlineKeyboardMarkup(keyboard)
 
@@ -363,6 +380,8 @@ class Bot:
 
     def forget_chat(self, chat):
         self.access_version[chat] += 1
+        if self.mini:
+            self.mini.entries = {key: value for key, value in self.mini.entries.items() if key[0] != chat}
         for key in list(self.drafts):
             if key[0] == chat:
                 del self.drafts[key]
@@ -397,6 +416,53 @@ class Bot:
         if self.accept(update) and not update.message.sender_chat:
             user = update.effective_user
             self.ledger.join(update.effective_chat.id, user.id, display_name(user))
+
+    def queue_scan(self, update, context, media):
+        chat, user = update.effective_chat.id, update.effective_user
+        ticket = self.mini.start_here(chat, user.id, entry="scanning")
+        context.application.create_task(
+            self.scan_for_app(chat, user, update.message, media, self.access_version[chat], ticket), update=update)
+
+    async def scan_for_app(self, chat, user, msg, media, version, ticket):
+        """An explicit /check imports a photo. Never post progress or errors to the group."""
+        def active():
+            return self.mini.enabled(chat) and self.access_version[chat] == version
+
+        try:
+            if (media.file_size or 0) > 10 * 1024 * 1024:
+                raise ValueError("Photo too large")
+            async with self.lock:
+                if not active():
+                    return
+                f = await media.get_file()
+                data = bytes(await f.download_as_bytearray())
+                receipt = await asyncio.to_thread(self.scan, data)
+        except Exception as exc:
+            logging.warning("Receipt scan failed (%s)", type(exc).__name__)
+            if active():
+                self.mini.start_here(chat, user.id, entry="check", ticket=ticket,
+                                     notice="Не удалось прочитать чек. Загрузите чёткое фото до 10 МБ.")
+            return
+        async with self.changes:
+            if not active():
+                return
+            self.ledger.join(chat, user.id, display_name(user))
+            token = hashlib.sha256(receipt.receipt_id.encode() if receipt.receipt_id else data).hexdigest()
+            draft = Draft(user.id, token, receipt, photo_file_id=media.file_id, thread_id=topic_id(msg))
+            prepare_currency(draft, self.ledger.currency(chat), message_time(msg))
+            self.mini.stage_from_chat(chat, draft, ticket=ticket)
+
+    async def queue_photo(self, update, context):
+        if not self.accept(update):
+            return
+        msg, chat = update.message, update.effective_chat.id
+        if self.mini and self.mini.enabled(chat):
+            caption = (msg.caption or "").lower().strip()
+            if not msg.sender_chat and caption in ("/check", f"/check@{context.bot.username.lower()}"):
+                media = msg.photo[-1] if msg.photo else msg.document
+                self.queue_scan(update, context, media)
+            return
+        context.application.create_task(self.photo(update, context), update=update)
 
     async def photo(self, update, context):
         if not self.accept(update):
@@ -451,9 +517,6 @@ class Bot:
         draft.occurred_at = message_time(msg)
         if not private:
             prepare_currency(draft, self.ledger.currency(chat), draft.occurred_at)
-        if self.mini and self.mini.enabled(chat) and not private:
-            self.mini.attach(draft, chat)
-            draft.photo_file_id = media.file_id
         self.drafts[chat, status.message_id] = draft
         text, keyboard = draft.private_preview() if private else draft.preview(self.names(chat))
         await send_text(status.edit_text, text, reply_markup=keyboard)
@@ -477,6 +540,8 @@ class Bot:
     async def expense_reply(self, update, context):
         msg, user, chat = update.message, update.effective_user, update.effective_chat.id
         reply = msg.reply_to_message
+        if self.mini and self.mini.enabled(chat):
+            return  # Do not consume replies to legacy expense prompts.
         if (not self.accept(update) or msg.sender_chat or not reply or not reply.from_user
                 or reply.from_user.id != context.bot.id or msg.text.lstrip().startswith("/")):
             return
@@ -513,13 +578,48 @@ class Bot:
         draft = Draft(user.id, token, Receipt([], amount), expense_name=name,
                       expense_reply_id=msg.message_id if from_reply else None)
         prepare_currency(draft, self.ledger.currency(chat), message_time(msg), input_currency=scale)
-        if self.mini and self.mini.enabled(chat):
-            self.mini.attach(draft, chat)
         self.ledger.join(chat, user.id, display_name(user))
         text, keyboard = draft.preview(self.names(chat))
         sent = await send_text(msg.reply_text, text, reply_markup=keyboard)
         self.drafts[chat, sent.message_id] = draft
         await track(sent.message_id, draft=True, lifetime=DRAFT_TTL)
+
+    async def app_command(self, command, update, context, respond):
+        msg, chat, user = update.message, update.effective_chat.id, update.effective_user
+        if command in ("app", "balance", "help", "start"):
+            await self.mini.refresh_launch()
+            texts = (APP_HELP,) if command in ("help", "start") else ("Collector · Чеки, расходы и баланс группы",)
+            if command == "balance":
+                texts = self.balance_messages(chat)
+            await respond(*texts, reply_markup=self.mini.keyboard(chat))
+            return
+        if msg.sender_chat:
+            return
+        self.ledger.join(chat, user.id, display_name(user))
+        if command == "check":
+            reply = msg.reply_to_message
+            if reply and (reply.photo or (reply.document and (reply.document.mime_type or "").startswith("image/"))):
+                media = reply.photo[-1] if reply.photo else reply.document
+                self.queue_scan(update, context, media)
+            else:
+                self.mini.start_here(chat, user.id, entry="check")
+        elif command == "expense":
+            if not context.args:
+                self.mini.start_here(chat, user.id, entry="expense")
+                return
+            try:
+                amount, name, scale = parse_expense(context.args, for_reply=True)
+            except ValueError as exc:
+                self.mini.start_here(chat, user.id, entry="expense", notice=str(exc))
+                return
+            draft = Draft(user.id, f"expense:{msg.message_id}", Receipt([], amount),
+                          expense_name=name, thread_id=topic_id(msg))
+            prepare_currency(draft, self.ledger.currency(chat), message_time(msg), input_currency=scale)
+            self.mini.stage_from_chat(chat, draft)
+        elif command == "paid":
+            self.mini.start_here(chat, user.id, entry="balance")
+        elif command in ("item", "total"):
+            self.mini.start_here(chat, user.id, entry="check", notice="Откройте черновик и исправьте чек в Collector.")
 
     async def command(self, update, context):
         async with self.changes:
@@ -541,15 +641,13 @@ class Bot:
                     "бота добавить номер в ALLOWED_CHAT_IDS и перезапустить бота."
                 )
             return
+        if self.mini and self.mini.enabled(chat) and command not in ("remind", "stats"):
+            await self.app_command(command, update, context, respond)
+            return
         args = context.args
         track = partial(track_bill, self.ledger, context.bot, chat, msg, user.id, command)
         if command == "app":
-            if self.mini and self.mini.enabled(chat):
-                await self.mini.refresh_launch()
-                await respond("Collector · Чеки, расходы и баланс группы",
-                              reply_markup=self.mini.keyboard(chat))
-            else:
-                await respond("Откройте /app в подключённой группе с миниаппом.")
+            await respond("Откройте /app в подключённой группе с миниаппом.")
         elif command == "expense":
             await self.expense(msg, user, args, track)
         elif command == "stats":
@@ -615,8 +713,7 @@ class Bot:
             elif msg.chat.type == "private":
                 await respond(PRIVATE_HELP)
             else:
-                extra = "\n\n/app — открыть Collector" if self.mini and self.mini.enabled(chat) else ""
-                await respond(HELP + extra, reply_markup=self.expense_button())
+                await respond(HELP, reply_markup=self.expense_button())
 
     @staticmethod
     def connect_button(context):
@@ -637,7 +734,8 @@ class Bot:
         counts = Counter(draft.destinations.values())
         for chat, title in draft.destinations.items():
             label = title if counts[title] == 1 else f"{title} ({chat})"
-            keyboard.append([button(f"Отправить в «{label}»", f"share:{draft.revision}:{-chat}")])
+            verb = "Создать черновик для" if self.mini else "Отправить в"
+            keyboard.append([button(f"{verb} «{label}»", f"share:{draft.revision}:{-chat}")])
         keyboard += [[self.connect_button(context)],
                      [button("Обновить список", f"groups:{draft.revision}:0"),
                       button("К чеку", f"back:{draft.revision}:0")]]
@@ -645,6 +743,9 @@ class Bot:
                   "Валюту можно будет выбрать в группе. Участники увидят позиции, суммы и имя плательщика. "
                   "Фото останется в личке.\n"
                   "Если группы нет, подключи её и обнови список.")
+        if self.mini:
+            prompt = (f"Чек на {money(draft.total).rsplit(' ', 1)[0]}. Выберите группу для расчёта. "
+                      "Черновик видите только вы. В группу придёт итог после подтверждения в Collector.")
         return money_text(prompt), InlineKeyboardMarkup(keyboard)
 
     async def share(self, draft, chat, user, context):
@@ -654,7 +755,13 @@ class Bot:
         group = Draft(user.id, draft.token, Receipt(list(draft.items), draft.total, discount=draft.discount))
         prepare_currency(group, self.ledger.currency(chat), draft.occurred_at)
         if self.mini and self.mini.enabled(chat):
-            self.mini.attach(group, chat)
+            mid, _ = self.mini.stage(chat, group)
+            self.ledger.join(chat, user.id, display_name(user))
+            draft.app_url = self.drafts[chat, mid].app_url
+            draft.shared_to = draft.destinations[chat]
+            draft.destinations.clear()
+            draft.revision += 1
+            return
         payer = display_name(user)
         text, keyboard = group.preview({user.id: payer})
         message = await send_text(context.bot.send_message, text, chat_id=chat, reply_markup=keyboard)
@@ -709,7 +816,7 @@ class Bot:
                 scope = context.bot.id, key[0], topic_id(query.message) or 0, "paid"
                 self.ledger.remember_replies(scope, extra_ids)
 
-    def finish(self, key, user, bot_id, action):
+    def finish(self, key, user, bot_id, action, *, from_app=False):
         """One commit path for both Telegram buttons and the web UI, with no awaits."""
         chat, message = key
         draft = self.drafts.get(key)
@@ -721,7 +828,7 @@ class Bot:
         kind = "Расход" if draft.expense_name else "Чек"
         notice = f"{kind} отменён."
         if action == "save":
-            if not draft.reviewing:
+            if not from_app and not draft.reviewing:
                 raise ValueError("Сначала подведи итог и проверь доли.")
             if draft.group_currency != self.ledger.currency(chat):
                 raise ValueError("Валюта группы изменилась. Создай расчёт заново.")
@@ -730,7 +837,7 @@ class Bot:
             names = self.names(chat)
             if not draft.has_transfer(shares):
                 notice = compose(*summary(draft, names), sep="\n")
-            elif self.ledger.record(chat, draft.token, user, shares, bill=(bot_id, message),
+            elif self.ledger.record(chat, draft.token, user, shares, bill=None if from_app else (bot_id, message),
                                     title=draft.expense_name, quote=draft.quote, original_total=draft.total):
                 del self.drafts[key]
                 lines = [f"{kind} учтён", *summary(draft, names), "Все долги — /balance"]
@@ -751,6 +858,9 @@ class Bot:
             await query.answer("Этот чат недоступен.")
             return
         chat = update.effective_chat.id
+        if self.mini and self.mini.enabled(chat):
+            await query.answer("Откройте /app в группе. Все изменения теперь в Collector.")
+            return
         key = chat, query.message.message_id
         fields = re.fullmatch(r"([a-z]+):([0-9]+):([0-9]+|[A-Z]{3})(?::([0-9]+))?", query.data or "")
         if not fields or (fields[1] != "currency" and not fields[3].isdigit()):
@@ -885,6 +995,8 @@ class Bot:
                     logging.warning("Could not send reminder")
 
     async def expire(self, context):
+        if self.mini:
+            self.mini.entries = {key: value for key, value in self.mini.entries.items() if value[0] > monotonic()}
         self.drafts = {k: v for k, v in self.drafts.items() if v.expires > monotonic()}
         due = defaultdict(list)
         for chat, mid in self.ledger.due_bills(context.bot.id):
@@ -913,7 +1025,7 @@ def build_app(token: str, ledger: Ledger, allowed: set[int], *, client=None, gro
     expense_reply = normal & filters.ChatType.GROUPS & filters.REPLY & filters.TEXT & ~filters.COMMAND
     app.add_handler(MessageHandler(expense_reply, bot.expense_reply))
     # Keep handling commands while the background OCR worker serializes scans.
-    app.add_handler(MessageHandler(normal & (filters.PHOTO | filters.Document.IMAGE), bot.photo, block=False))
+    app.add_handler(MessageHandler(normal & (filters.PHOTO | filters.Document.IMAGE), bot.queue_photo))
     # A separate handler group also sees ordinary photos ignored by the scanner.
     ordinary = normal & filters.ChatType.GROUPS & ~filters.StatusUpdate.ALL & ~filters.COMMAND
     app.add_handler(MessageHandler(ordinary, bot.remember_sender), group=1)

@@ -197,6 +197,22 @@ class GroupFlowTest(IsolatedAsyncioTestCase):
         await message(text="/balance@split_test_bot")
         self.assertIn("Долгов нет", api.last["text"])
 
+    async def test_only_stock_menu_is_updated_to_describe_silent_commands(self):
+        api, _, _, _, _ = await self.connected_group()
+        chat = CHAT["id"]
+        previous = [command.to_dict() for command in service.PREVIOUS_GROUP_MENU]
+        custom = [dict(previous[0], description="Наше меню"), *previous[1:]]
+        api.menus[chat] = custom
+        await service.ensure_group_menu(self.app.bot, chat)
+        self.assertEqual(api.menus[chat], custom)
+        api.menus[chat] = previous
+        await service.ensure_group_menu(self.app.bot, chat)
+        await service.ensure_group_menu(self.app.bot, chat)
+        self.assertEqual(api.requests.count("setMyCommands"), 1)
+        menu = {c["command"]: c["description"] for c in api.menus[chat]}
+        for cmd in ("check", "expense", "paid"):
+            self.assertIn("/app", menu[cmd])
+
     async def test_collector_group_and_private_launch(self):
         from aiohttp.web import TCPSite
 
@@ -220,16 +236,36 @@ class GroupFlowTest(IsolatedAsyncioTestCase):
             await message(text="/app")
         self.assertEqual(api.last["reply_markup"]["inline_keyboard"][0][0]["url"],
                          "https://t.me/split_test_bot?startapp=" + view)
-        await message(text="/expense 150 Такси")
-        url, = [b["url"] for row in api.last["reply_markup"]["inline_keyboard"] for b in row
-                if b["text"].startswith("Другая валюта")]
-        self.assertTrue(url.startswith("https://t.me/split_test_bot?startapp=receipt_" + mini.key(CHAT["id"]) + "_"))
-        self.assertLessEqual(len(url.split("=")[-1]), 64)
-        self.assertEqual(db.debts(CHAT["id"]), [])
-        mid = api.last["message_id"]
-        await press(OWNER, "currency", "RUB")
-        self.assertEqual(api.last["message_id"], mid)
-        self.assertEqual(api.last["reply_markup"]["inline_keyboard"][0][0]["url"], url)
+        chat, uid = CHAT["id"], OWNER["id"]
+        before = len(api.replies)
+        await message(text="/expense 150 Такси", is_topic_message=True, message_thread_id=42)
+        self.assertEqual(len(api.replies), before)
+        self.assertEqual(db.debts(chat), [])
+        ((cid, mid), draft), = mini.bot.drafts.items()
+        self.assertEqual((cid, draft.owner, draft.expense_name, draft.total), (chat, uid, "Такси", 15000))
+        self.assertEqual(draft.thread_id, 42)
+        self.assertEqual(mini.entries[chat, uid][2], mid)
+        self.assertTrue(draft.pending_currency)
+        self.assertTrue(draft.app_url.startswith("https://t.me/split_test_bot?startapp=receipt_" + mini.key(chat) + "_"))
+        self.assertLessEqual(len(draft.app_url.split("=")[-1]), 64)
+        await message(text="/check", sender=FRIEND)
+        self.assertEqual(mini.entries[chat, FRIEND["id"]][1], "check")
+        self.assertEqual(mini.entries[chat, uid][2], mid)
+        await message(text="/expense", sender=FRIEND)
+        self.assertEqual(mini.entries[chat, FRIEND["id"]][1], "expense")
+        await message(text="/expense abc", sender=FRIEND)
+        self.assertTrue(mini.entries[chat, FRIEND["id"]][3])
+        await message(text="/join", sender=FRIEND)
+        self.assertIn(FRIEND["id"], db.members(chat))
+        await message(text="/paid")
+        self.assertEqual(mini.entries[chat, uid][1], "balance")
+        self.assertEqual(len(api.replies), before)
+        with patch.dict(BOT, has_main_web_app=True):
+            await message(text="/balance")
+        self.assertIn("Долгов нет", api.last["text"])
+        self.assertEqual(len(api.replies), before + 1)
+        self.assertEqual(api.last["reply_markup"]["inline_keyboard"][0][0]["url"],
+                         "https://t.me/split_test_bot?startapp=" + view)
         # A second chat can be connected while the same polling process is running.
         with patch.dict(CHAT, id=-81, title="Поездка"), patch.dict(BOT, has_main_web_app=True):
             await message(text="/connect")
@@ -245,6 +281,75 @@ class GroupFlowTest(IsolatedAsyncioTestCase):
             await message(text="/disconnect")
             self.assertFalse(mini.enabled(-81))
         self.assertTrue(mini.enabled(CHAT["id"]))
+
+    async def test_mini_explicit_photos_and_private_share_are_silent(self):
+        from receiptbot.bot import Draft
+        from receiptbot.mini import Mini
+        from types import SimpleNamespace
+        api, db, scanner, message, _ = await self.connected_group()
+        bot = self.app.bot_data["receipt_bot"]
+        mini = bot.mini = Mini(self.app, "https://example.org")
+        chat, user = CHAT["id"], OWNER["id"]
+        before = len(api.replies)
+        pic = [dict(FILE, width=80, height=80)]
+        scanner.scan.return_value = Receipt([Item("Чай", 200)], 200)
+        await message(photo=pic, caption="/check@another_bot")
+        await message(photo=pic, reply_to_message=api.last)
+        await asyncio.sleep(0)
+        scanner.scan.assert_not_called()
+        await message(photo=pic, caption="/check@split_test_bot")
+
+        async def wait_for_scan():
+            for _ in range(100):
+                if (chat, user) in mini.entries and mini.entries[chat, user][1] != "scanning":
+                    return mini.entries.pop((chat, user))
+                await asyncio.sleep(0.01)
+            self.fail("No silent draft after /check")
+        mid = (await wait_for_scan())[2]
+        self.assertEqual(bot.drafts[chat, mid].photo_file_id, "img")
+        self.assertEqual(bot.drafts[chat, mid].owner, user)
+        self.assertTrue(bot.drafts[chat, mid].pending_currency)
+        original = dict(chat=CHAT, message_id=66, photo=pic, date=1, **{"from": OWNER})
+        await message(text="/check", reply_to_message=original)
+        self.assertEqual((await wait_for_scan())[2], mid)
+        self.assertEqual(len(bot.drafts), 1)
+        scanner.scan.side_effect = ValueError()
+        await message(photo=pic, caption="/check")
+        self.assertIn("прочитать", (await wait_for_scan())[3])
+        personal = Draft(user, "private", Receipt([Item("Вода", 500)], 500), private=True,
+                         destinations={chat: CHAT["title"]})
+        await bot.share(personal, chat, User(**OWNER), SimpleNamespace(bot=self.app.bot))
+        self.assertTrue(personal.app_url)
+        self.assertEqual(len(bot.drafts), 2)
+        self.assertEqual(len(api.replies), before)
+        self.assertEqual(db.debts(chat), [])
+        await message(text="/disconnect")
+        self.assertFalse(bot.drafts)
+        self.assertFalse(mini.entries)
+
+    async def test_slow_chat_scan_does_not_replace_a_newer_expense_on_launch(self):
+        from receiptbot.mini import Mini
+
+        api, db, scanner, message, _ = await self.connected_group()
+        bot = self.app.bot_data["receipt_bot"]
+        mini = bot.mini = Mini(self.app, "https://example.org")
+        chat, user = CHAT["id"], OWNER["id"]
+        scanner.scan.return_value = Receipt([Item("Чай", 200)], 200)
+        before = len(api.replies)
+        async with bot.lock:
+            await asyncio.wait_for(message(photo=[dict(FILE, width=80, height=80)], caption="/check"), 2)
+            self.assertEqual(mini.entries[chat, user][1], "scanning")
+            await message(text="/expense 150 Такси")
+            expense = mini.entries[chat, user][2]
+            self.assertEqual(bot.drafts[chat, expense].expense_name, "Такси")
+        for _ in range(100):
+            if len(bot.drafts) == 2:
+                break
+            await asyncio.sleep(0.01)
+        self.assertEqual(len(bot.drafts), 2)
+        self.assertEqual(mini.entries[chat, user][2], expense)
+        self.assertEqual(len(api.replies), before)
+        self.assertEqual(db.debts(chat), [])
 
     async def test_latest_reply_per_command_shared_by_group_members(self):
         api, db, _, message, _ = await self.connected_group()

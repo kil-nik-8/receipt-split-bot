@@ -708,6 +708,6 @@ class TestBot(unittest.IsolatedAsyncioTestCase):
     async def test_telegram_application_can_be_built_offline(self):
         app = build_app("123:dummy", self.db, {-10})
         self.assertTrue(app.job_queue.get_jobs_by_name("remind"))
-        self.assertEqual(
-            [h.callback.__name__ for h in app.handlers[0] if not h.block], ["photo"]
-        )
+        # Register the intent in update order, before starting the background OCR task.
+        bot = app.bot_data["receipt_bot"]
+        self.assertIn(bot.queue_photo, [h.callback for h in app.handlers[0] if h.block])

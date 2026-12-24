@@ -5,9 +5,9 @@ import hmac
 import json
 import re
 import secrets
+import sqlite3
 from contextlib import suppress
 from copy import copy
-from functools import partial
 from time import monotonic, time
 from urllib.parse import urlsplit
 
@@ -22,7 +22,7 @@ from .currency import require_currency
 from .fx import NoRate, check_total, get_quote, operation_time, prepare_currency, select_currency
 from .mentions import send_text
 from .mini_auth import Denied, identity
-from .replies import DRAFT_TTL, delete_group_input, track_bill
+from .replies import PHOTO_PROMPT_TTL
 
 MAX_PHOTO = 10 * 1024 * 1024
 MAX_JSON = 96 * 1024
@@ -46,6 +46,10 @@ def image_type(data):
     return None
 
 
+class DraftLimit(ValueError):
+    pass
+
+
 class Mini:
     def __init__(self, application, url, chat=None):
         self.bot = application.bot_data["receipt_bot"]
@@ -59,6 +63,9 @@ class Mini:
         self.titles = {}
         self.main = getattr(getattr(self.tg, "bot", None), "has_main_web_app", False) is True
         self.downloads = asyncio.Semaphore(2)
+        self.entries = {}  # One short-lived launch request per (group, payer).
+        # Stay outside Telegram message IDs and below the exact JS integer limit.
+        self.next_id = (1 << 32) + secrets.randbits(51)
 
     def enabled(self, chat):
         return chat < 0 and chat in self.bot.allowed
@@ -96,6 +103,40 @@ class Mini:
 
     def attach(self, draft, chat):
         draft.app_url = self.link(f"receipt_{self.key(chat)}_{secrets.token_urlsafe(12)}")
+
+    def start_here(self, chat, user, *, entry=None, focus=None, notice=None, ticket=None):
+        # A slow scan still creates a draft, but must not take over a newer command.
+        if ticket is not None and self.entries.get((chat, user)) is not ticket:
+            return
+        intent = (monotonic() + PHOTO_PROMPT_TTL, entry, focus, notice)
+        self.entries[chat, user] = intent
+        return intent
+
+    def stage(self, chat, draft):
+        """Create a payer-only draft without a Telegram message. Hold bot.changes."""
+        if not self.enabled(chat) or draft.private:
+            raise ValueError("Группа не подключена.")
+        if self.bot.ledger.has_event(chat, draft.token):
+            raise ValueError("Этот расчёт уже учтён. Проверьте историю.")
+        for (cid, mid), old in self.bot.drafts.items():
+            if (cid == chat and not old.private and old.owner == draft.owner and
+                    old.token == draft.token and old.expires > monotonic()):
+                return mid, "Открыт существующий расчёт."
+        if draft.photo_data and sum(len(d.photo_data or b"") for d in self.bot.drafts.values()) + len(
+                draft.photo_data) > 3 * MAX_PHOTO:
+            raise DraftLimit("Завершите открытые чеки или пришлите фото в группу с подписью /check.")
+        self.attach(draft, chat)
+        self.next_id += 1
+        self.bot.drafts[chat, self.next_id] = draft
+        return self.next_id, None
+
+    def stage_from_chat(self, chat, draft, *, ticket=None):
+        try:
+            focus, notice = self.stage(chat, draft)
+        except ValueError as exc:
+            self.start_here(chat, draft.owner, notice=str(exc), ticket=ticket)
+        else:
+            self.start_here(chat, draft.owner, focus=focus, notice=notice, ticket=ticket)
 
     def keyboard(self, chat):
         button = InlineKeyboardButton("Открыть Collector", url=self.link("group_" + self.key(chat)))
@@ -271,17 +312,27 @@ class GroupRequest:
         self.bot.ledger.join(self.chat, self.uid, display_name(self.person))
         if request.path == "/photo":
             return await self.photo(data.get("id"))
+        entry = None
         if request.path == "/scan":
             uploaded = int(time())
             draft = await self.scan(request)
             async with self.bot.changes:
                 await self.authorize()
                 prepare_currency(draft, self.bot.ledger.currency(self.chat), uploaded)
-                focus, notice = await self.create(draft)
+                focus, notice = self.create(draft)
         elif data.get("action") == "state":
             focus = next((mid for (chat, mid), d in self.bot.drafts.items()
-                          if chat == self.chat and view and d.app_url and d.app_url.endswith("=" + view)), None)
+                          if chat == self.chat and d.owner == self.uid and view and d.app_url
+                          and d.app_url.endswith("=" + view)), None)
             notice = None
+            intent = self.mini.entries.get((self.chat, self.uid))
+            if intent and intent[0] > monotonic() and not view.startswith("receipt_"):
+                if data.get("open") is True:
+                    _, entry, focus, notice = intent
+                    if entry == "scanning":
+                        entry = "check"
+                    else:
+                        del self.mini.entries[self.chat, self.uid]
         else:
             try:
                 # Never wait for the public FX provider while holding the bot's write lock.
@@ -300,6 +351,16 @@ class GroupRequest:
         result = mini_logic.state(self.bot, self.chat, self.uid, self.title, focus)
         result["groupKey"] = self.mini.key(self.chat)
         result["canSetCurrency"] = self.admin
+        if self.admin:
+            result["currencyLocked"] = self.has_open_drafts()
+        intent = self.mini.entries.get((self.chat, self.uid))
+        if intent and intent[0] > monotonic():
+            if intent[1] == "scanning":
+                result["scanning"] = True
+            elif intent[3] and intent[1] != "expense":
+                result["scanNotice"] = intent[3]
+        if entry:
+            result["entry"] = entry
         if notice:
             result["notice"] = notice
         return web.json_response(result)
@@ -350,7 +411,7 @@ class GroupRequest:
 
     def active(self, mid):
         draft = self.bot.drafts.get((self.chat, mid)) if type(mid) is int else None
-        if draft is None or draft.private or draft.expires <= monotonic():
+        if draft is None or draft.owner != self.uid or draft.private or draft.expires <= monotonic():
             raise Problem(409, STALE)
         return draft
 
@@ -390,25 +451,51 @@ class GroupRequest:
         token = hashlib.sha256(receipt.receipt_id.encode() if receipt.receipt_id else raw).hexdigest()
         return Draft(self.uid, token, receipt, photo_data=raw)
 
-    async def create(self, draft):
-        chat, ledger = self.chat, self.bot.ledger
-        if ledger.db.execute("SELECT 1 FROM events WHERE chat=? AND token=?", (chat, draft.token)).fetchone():
-            raise Problem(409, "Этот расчёт уже учтён. Проверьте историю.")
-        for (cid, mid), old in self.bot.drafts.items():
-            if cid == chat and not old.private and old.token == draft.token and old.expires > monotonic():
-                return mid, "Открыт существующий расчёт."
-        if draft.photo_data and sum(len(d.photo_data or b"") for d in self.bot.drafts.values()) + len(
-                draft.photo_data) > 3 * MAX_PHOTO:
-            raise Problem(429, "Завершите открытые чеки или пришлите фото в группу с подписью /check.")
-        self.mini.attach(draft, chat)
-        text, keyboard = draft.preview(self.bot.names(chat))
-        sent = await send_text(self.tg.send_message, text, chat_id=chat, reply_markup=keyboard)
-        self.check_access()
-        mid = sent.message_id
-        self.bot.drafts[chat, mid] = draft
-        await track_bill(ledger, self.tg, chat, sent, draft.owner, "expense" if draft.expense_name else "check",
-                         mid, draft=True, lifetime=DRAFT_TTL)
-        return mid, None
+    def create(self, draft):
+        try:
+            return self.mini.stage(self.chat, draft)
+        except DraftLimit as exc:
+            raise Problem(429, str(exc)) from None
+        except ValueError as exc:
+            raise Problem(409, str(exc)) from None
+
+    async def announce(self, messages, thread):
+        # The operation is already committed. Never retry a send after an ambiguous error.
+        ledger = self.bot.ledger
+        event_id = ledger.version(self.chat)
+        ids = []
+        notice = None
+        try:
+            for text in messages:
+                self.check_access()
+                sent = await send_text(self.tg.send_message, text, chat_id=self.chat, message_thread_id=thread)
+                ids.append(sent.message_id)
+        except TelegramError:
+            notice = "Расход учтён, но отправить итог в группу не удалось. Не создавайте его повторно."
+        if ids:
+            try:
+                ledger.remember_announcements(self.chat, event_id, self.tg.id, ids)
+            except sqlite3.Error:
+                notice = notice or "Расход учтён. При удалении расхода сообщение с итогом останется в чате."
+        return notice
+
+    async def delete_expense(self, data):
+        ledger = self.bot.ledger
+        event = data.get("id")
+        ids = ledger.announcement_ids(self.chat, event, self.tg.id)
+        if not ledger.delete_expense(self.chat, event, self.uid, data.get("version")):
+            raise Problem(409, "Расход недоступен для удаления или баланс изменился. Обновите историю.")
+        if ids:
+            try:
+                for start in range(0, len(ids), 100):
+                    await self.tg.delete_messages(chat_id=self.chat, message_ids=ids[start:start + 100])
+            except TelegramError:
+                return None, "Расход удалён. Telegram не разрешил убрать прежний итог из чата."
+        return None, None
+
+    def has_open_drafts(self):
+        return any(cid == self.chat and not d.private and d.expires > monotonic()
+                   for (cid, _), d in self.bot.drafts.items())
 
     async def change(self, data, prepared=None):
         uid = self.uid
@@ -418,16 +505,17 @@ class GroupRequest:
         if action == "setCurrency":
             if not self.admin:
                 raise Problem(400, "Менять валюту расчётов может только администратор группы.")
-            if any(cid == chat and not d.private and d.expires > monotonic()
-                   for (cid, _), d in self.bot.drafts.items()):
+            if self.has_open_drafts():
                 raise ValueError("Завершите или отмените открытые расчёты группы.")
             ledger.set_currency(chat, data.get("currency"))
             return None, None
         if action in ("expense", "manual"):
-            mid, notice = await self.create(prepared)
+            mid, notice = self.create(prepared)
             if prepared.pending_currency and not notice:
                 notice = "Курс недоступен. Черновик сохранён, повторите выбор валюты позже."
             return mid, notice
+        if action == "deleteExpense":
+            return await self.delete_expense(data)
         if action == "settle":
             debtor, current = data.get("from"), data.get("version")
             if type(debtor) is not int or type(current) is not int or not ledger.settle(chat, debtor, uid, current):
@@ -435,39 +523,25 @@ class GroupRequest:
             return None, None
         mid = data.get("id")
         draft = self.checked_draft(data)
-        notice = None
-        closing = action in ("save", "cancel")
-        if closing:
-            recorded, messages = self.bot.finish((chat, mid), uid, self.tg.id, action)
-            if not recorded:
-                await track_bill(ledger, self.tg, chat, None, uid, "expense" if draft.expense_name else "check",
-                                 mid, replaces=mid)
-                notice = str(messages[0])
-            elif draft.expense_reply_id is not None:
-                with suppress(TelegramError):
-                    group = await self.tg.get_chat(chat)
-                    await delete_group_input(self.tg, group, draft.expense_reply_id)
-            keyboard = None
+        if action in ("save", "cancel"):
+            if action == "save" and ledger.has_event(chat, draft.token):
+                raise Problem(409, "Этот расчёт уже учтён. Закройте черновик и проверьте историю.")
+            recorded, messages = self.bot.finish((chat, mid), uid, self.tg.id, action, from_app=True)
+            if recorded:
+                # A second payer may have privately scanned the same QR. Close that copy too,
+                # so its old save button cannot recreate an intentionally deleted expense.
+                for key, other in list(self.bot.drafts.items()):
+                    if key[0] == chat and other.token == draft.token:
+                        del self.bot.drafts[key]
+                return None, await self.announce(messages, draft.thread_id)
+            return None, str(messages[0])
+        if action == "currency":
+            if draft.token != prepared.token:
+                raise Problem(409, STALE)
+            self.bot.drafts[chat, mid] = prepared
         else:
-            if action == "currency":
-                if draft.token != prepared.token or draft.owner != uid:
-                    raise Problem(409, STALE)
-                self.bot.drafts[chat, mid] = draft = prepared
-            else:
-                mini_logic.mutate(draft, uid, self.bot.names(chat), data)
-            text, keyboard = draft.preview(self.bot.names(chat))
-            messages = [text]
-        # A Telegram outage after a ledger commit must never trigger a second charge.
-        self.check_access()
-        edit = partial(self.tg.edit_message_text, chat_id=chat, message_id=mid)
-        try:
-            await send_text(edit, messages[0], reply_markup=keyboard)
-            for message in messages[1:]:
-                await send_text(self.tg.send_message, message, chat_id=chat)
-        except TelegramError as exc:
-            if "message is not modified" not in str(exc).casefold():
-                notice = "Изменения приняты, но сообщение в группе не обновилось. Сверьте данные в Collector."
-        return None if closing else mid, notice
+            mini_logic.mutate(draft, uid, self.bot.names(chat), data)
+        return mid, None
 
 
 async def start_mini(application, url, chat=None):

@@ -1,5 +1,6 @@
 """One ledger per Telegram chat. Shares are integer minor units of the group's currency."""
 
+import re
 import sqlite3
 from decimal import Decimal
 from pathlib import Path
@@ -37,6 +38,11 @@ class Ledger:
             CREATE TABLE IF NOT EXISTS event_titles (
                 event INTEGER PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE,
                 title TEXT NOT NULL CHECK(length(title) BETWEEN 1 AND 80)
+            );
+            CREATE TABLE IF NOT EXISTS event_announcements (
+                event INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+                bot INTEGER NOT NULL, message INTEGER NOT NULL,
+                PRIMARY KEY(event, bot, message)
             );
             CREATE TABLE IF NOT EXISTS group_currencies (
                 chat INTEGER PRIMARY KEY, currency TEXT NOT NULL
@@ -178,6 +184,17 @@ class Ledger:
             self.db.execute("INSERT INTO group_currencies VALUES(?,?) ON CONFLICT(chat) "
                             "DO UPDATE SET currency=excluded.currency", (chat, code))
 
+    def has_event(self, chat: int, token: str) -> bool:
+        """A delivered command or Mini App nonce stays consumed even after deletion."""
+        return self.db.execute(
+            "SELECT 1 FROM events WHERE chat=? AND token=?", (chat, token)
+        ).fetchone() is not None
+
+    def _check_debts(self, chat: int):
+        # A full repayment must also fit in a single, exactly representable operation.
+        if any(debt >= 2**53 for _, _, debt in self.debts(chat)):
+            raise ValueError("Сумма долга превышает допустимый предел.")
+
     def record(self, chat: int, token: str, payer: int, shares: dict[int, int], *,
                bill=None, title: str | None = None, quote: Quote | None = None,
                original_total: int | None = None) -> bool:
@@ -216,9 +233,7 @@ class Ledger:
             self.db.executemany("INSERT INTO shares VALUES(?,?,?)", (
                 (event.lastrowid, user, amount) for user, amount in shares.items()
             ))
-            # A full repayment must also fit in a single, exactly representable operation.
-            if any(debt >= 2**53 for _, _, debt in self.debts(chat)):
-                raise ValueError("Сумма долга превышает допустимый предел.")
+            self._check_debts(chat)
             if title is not None:
                 self.db.execute("INSERT INTO event_titles VALUES(?,?)", (event.lastrowid, title))
             if bill:
@@ -228,6 +243,59 @@ class Ledger:
                                 (bot, chat, message))
         return True
 
+    def remember_announcements(self, chat: int, event_id: int, bot_id: int, message_ids: list[int]) -> bool:
+        """Only link posted summaries if the purchase still exists after the Telegram call."""
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if not self.db.execute(
+                    "SELECT 1 FROM events WHERE chat=? AND id=? AND payer IS NOT NULL AND token NOT LIKE 'paid:%'",
+                    (chat, event_id)).fetchone():
+                return False
+            self.db.executemany(
+                "INSERT OR IGNORE INTO event_announcements(event,bot,message) VALUES (?,?,?)",
+                ((event_id, bot_id, mid) for mid in message_ids if type(mid) is int and mid > 0),
+            )
+        return True
+
+    def announcement_ids(self, chat: int, event_id: int, bot_id: int) -> list[int]:
+        if type(event_id) is not int or not 0 < event_id < 2**63:
+            return []
+        rows = self.db.execute("""
+            SELECT message FROM event_announcements JOIN events ON id=event
+            WHERE chat=? AND event=? AND bot=? ORDER BY message
+        """, (chat, event_id, bot_id))
+        return [mid for mid, in rows]
+
+    def delete_expense(self, chat: int, event_id: int, user: int, version: int) -> bool:
+        """Withdraw a payer's purchase. Actual transfers remain in the ledger."""
+        if any(type(n) is not int or not -(2**63) <= n < 2**63 for n in (chat, event_id, user, version)):
+            return False
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if version != self.version(chat):
+                return False
+            # Reopening a balance in a previous group currency would make it invisible.
+            row = self.db.execute("""
+                SELECT token FROM events LEFT JOIN event_fx ON event_fx.event=id
+                WHERE chat=? AND id=? AND payer=? AND token NOT LIKE 'paid:%'
+                  AND coalesce(group_currency, 'RUB')=?
+            """, (chat, event_id, user, self.currency(chat))).fetchone()
+            if not row:
+                return False
+
+            # Reserve a fresh version even when removing the very last event. Keep
+            # only a marker with no shares, title or FX data. A fresh photo scan
+            # may reuse its fingerprint, unlike a replayed command or form nonce.
+            token = row[0]
+            if re.fullmatch(r"[a-f0-9]{64}", token):
+                token = f"deleted:{event_id}"
+            next_id = self.db.execute("SELECT max(id)+1 FROM events").fetchone()[0]
+            self.db.execute("DELETE FROM shares WHERE event=?", (event_id,))
+            self.db.execute("DELETE FROM events WHERE id=?", (event_id,))
+            self.db.execute("INSERT INTO events(id,chat,token) VALUES(?,?,?)", (next_id, chat, token))
+            self._check_debts(chat)
+        return True
+
     def recent_events(self, chat: int) -> list[dict]:
         """Return up to 100 events. Pre-currency records always represent rubles."""
         rows = self.db.execute("""
@@ -235,7 +303,7 @@ class Ledger:
                 SELECT id, payer, CAST(strftime('%s', created) AS INTEGER) AS ts,
                        token LIKE 'paid:%' AS payment,
                        token LIKE 'expense:%' OR token LIKE 'mini:expense:%' AS expense
-                FROM events WHERE chat=? ORDER BY id DESC LIMIT 100
+                FROM events WHERE chat=? AND payer IS NOT NULL ORDER BY id DESC LIMIT 100
             )
             SELECT id, ts, payer, payment, expense, title, user, amount, original_total,
                    currency, group_currency, rate, occurred_at, rate_at, source

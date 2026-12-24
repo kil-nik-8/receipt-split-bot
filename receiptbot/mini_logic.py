@@ -1,7 +1,7 @@
-"""Mini App views and synchronous changes to the bot's shared group drafts.
+"""Mini App views and synchronous changes to payer-owned group drafts.
 
 The transport authenticates Telegram users, selects the chat and checks the
-message revision before invoking these functions on the bot event loop.
+draft revision before invoking these functions on the bot event loop.
 """
 from __future__ import annotations
 
@@ -43,7 +43,7 @@ def _view(message: int, draft: Draft) -> dict:
     converted = quote.convert(draft.total) if quote and draft.total else draft.total
     return {
         "id": message, "revision": draft.revision, "owner": draft.owner,
-        "title": draft.expense_name or f"Чек №{message}", "expense": bool(draft.expense_name),
+        "title": draft.expense_name or "Чек", "expense": bool(draft.expense_name),
         "total": draft.total, "qr": draft.receipt.qr_total, "discount": draft.discount,
         "byItem": draft.by_item, "canAssign": draft.can_assign, "reviewing": draft.reviewing,
         "people": sorted(draft.people), "items": items,
@@ -66,14 +66,19 @@ def state(bot: Bot, chat: int, user: int, group: str, focus: int | None = None) 
         raise ValueError("Участник не найден в группе.")
     now = monotonic()
     drafts = [_view(message, draft) for (cid, message), draft in bot.drafts.items()
-              if cid == chat and not draft.private and draft.expires > now]
+              if cid == chat and draft.owner == user and not draft.private and draft.expires > now]
+    history = bot.ledger.recent_events(chat)
+    currency = bot.ledger.currency(chat)
+    for event in history:
+        event["canDelete"] = (event["payer"] == user and not event["payment"]
+                              and event["groupCurrency"] == currency)
     return {
         "me": user, "group": group, "currencies": CURRENCIES, "groupCurrency": bot.ledger.currency(chat),
         "people": [{"id": uid, "name": name} for uid, name in names.items()],
         "version": bot.ledger.version(chat),
         "debts": [{"from": sender, "to": receiver, "amount": amount}
                   for sender, receiver, amount in bot.ledger.debts(chat)],
-        "history": bot.ledger.recent_events(chat),
+        "history": history,
         "drafts": sorted(drafts, key=lambda row: row["id"], reverse=True),
         "focus": focus if any(row["id"] == focus for row in drafts) else None,
     }
@@ -162,7 +167,8 @@ def _edit(draft: Draft, data: dict):
     draft.discount = discount
     draft.skipped.clear()
     draft.claims.clear()
-    draft.people = {draft.owner}
+    if not draft.expense_name:
+        draft.people = {draft.owner}
     draft.by_item = draft.can_assign
     draft.page = 0
     draft.generation += 1
@@ -170,19 +176,15 @@ def _edit(draft: Draft, data: dict):
 
 
 def mutate(draft: Draft, user: int, names: dict[int, str], data: dict):
-    if draft.private or type(user) is not int or user not in names or not isinstance(data, dict):
+    if draft.private or type(user) is not int or user != draft.owner or user not in names or not isinstance(data, dict):
         raise ValueError("Нет доступа к расчёту.")
     action = data.get("action")
     if draft.pending_currency and action != "edit":
         raise ValueError("Сначала плательщик должен выбрать валюту.")
-    if action in ("mode", "review", "reopen"):
+    if action == "mode":
         draft.click(action, 0, user, names)
         return
-    if draft.reviewing:
-        raise ValueError("Голосование закрыто. Плательщик может вернуться к выбору.")
     if action == "edit":
-        if user != draft.owner:
-            raise ValueError("Править чек может только плательщик.")
         _edit(draft, data)
         return
     if action == "claim" and draft.by_item:
@@ -191,14 +193,9 @@ def mutate(draft: Draft, user: int, names: dict[int, str], data: dict):
             raise ValueError("Позиция не найдена.")
         if draft.options[index].amount <= 0:
             raise ValueError("Бесплатную позицию делить не нужно.")
-        previous = draft.claims.get(index, set())
-    elif action == "participants" and not draft.by_item:
-        previous = draft.people
-    else:
+    elif action != "participants" or draft.by_item:
         raise ValueError("Действие недоступно для этого расчёта.")
     selected = _people(data, names)
-    if user != draft.owner and (previous ^ selected) - {user}:
-        raise ValueError("Менять выбор других участников может только плательщик.")
     if action == "participants":
         draft.people = selected
     elif selected:
